@@ -107,12 +107,18 @@ async function run($: EngineInterface, line: string): Promise<void> {
   }
 }
 
+/** A model switch in a chat shorter than this isn't worth a warning. */
+const MIN_WARN_TOKENS = 30_000
 /** A tier gap this big counts as a new kind of task, so the same direction may be asked again. */
 const NEW_TASK_GAP = 2
 /** How the person wants model-coach to behave; chosen in the first-run setup, changed with /coach setup. */
 type Settings = {
-  /** every: whenever it doesn't fit; once: once per direction per session; model: only when a different model fits; never: status line only. */
-  often: 'every' | 'once' | 'model' | 'never'
+  /** every: whenever it doesn't fit; once: once per direction per chat; never: status line only. */
+  often: 'every' | 'once' | 'never'
+  /** What it may suggest changing: the model, the effort, or either. */
+  scope: 'both' | 'model' | 'effort'
+  /** Warn with the usage cost when you switch models yourself in a long chat. */
+  warnSwitch: boolean
   /** both: up and down; save: only to save usage; more: only when the task needs more. */
   direction: 'both' | 'save' | 'more'
   /** What the question box includes. */
@@ -123,13 +129,16 @@ type Settings = {
   mode: 'ask' | 'auto'
 }
 
-const DEFAULTS: Settings = { often: 'once', direction: 'both', showWhy: true, showPrice: true, showUsage: true, mode: 'ask' }
+const DEFAULTS: Settings = { often: 'once', scope: 'both', warnSwitch: true, direction: 'both', showWhy: true, showPrice: true, showUsage: true, mode: 'ask' }
 const SETTINGS_KEY = 'settings'
 
 async function readSettings($: EngineInterface): Promise<Settings | undefined> {
   const raw = await $.store.get(SETTINGS_KEY)
   if (typeof raw !== 'object' || raw === null) return undefined
-  return { ...DEFAULTS, ...(raw as Partial<Settings>) }
+  const r = raw as Omit<Partial<Settings>, 'often'> & { often?: string }
+  // 0.7.0 had "only model changes" as a how-often choice; it is now its own question.
+  if (r.often === 'model') return { ...DEFAULTS, ...r, often: 'once', scope: 'model' }
+  return { ...DEFAULTS, ...(r as Partial<Settings>) }
 }
 
 /** One setup question; a typed answer or a dismissed box keeps the default. */
@@ -149,21 +158,25 @@ async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<S
     ? 'model-coach checks each prompt before Claude starts and suggests a different model or effort when yours is a poor fit.' +
       plan +
       '\n\nOne thing to know: switching models in the middle of a chat makes the new model re-read the whole chat once, and that uses plan usage. In a long chat that can cost more than switching saves, so model-coach stays quiet about going cheaper when that is the case.' +
-      '\n\nFour quick questions. Change them any time with /coach setup.\n\n'
+      '\n\nSix quick questions. Change them any time with /coach setup.\n\n'
     : ''
   const direction = await pick($, `${intro}What should it look for?\n\n• Cheaper: the task is simple, so a smaller model does it for less of your usage.\n• Stronger: the task is hard, so a bigger model or more thinking gives a better result.`, 'Look for', [
     ['both', 'Both (Recommended)'],
     ['save', 'Only cheaper: save usage'],
     ['more', 'Only stronger: better results'],
   ] as const, DEFAULTS.direction)
+  const scope = await pick($, 'What may it suggest changing?\n\n• The model: for example Sonnet to Opus.\n• The effort: how hard the model thinks, for example Medium to High. Same price per token, more or less thinking.', 'Change', [
+    ['both', 'Model and effort (Recommended)'],
+    ['model', 'Model only'],
+    ['effort', 'Effort only'],
+  ] as const, DEFAULTS.scope)
   const mode = await pick($, 'When it finds a better fit, what should it do?\n\n• Ask first: a Switch / Keep box appears before Claude starts. You decide every time.\n• Switch for me: it switches by itself and shows a small pop-up saying what it did. No interruption, but no chance to say no.', 'Switching', [
     ['ask', 'Ask me first (Recommended)'],
     ['auto', 'Switch for me and tell me'],
   ] as const, DEFAULTS.mode)
-  const often = await pick($, 'How often can it speak up?\n\nA chat is one conversation. If you pick Keep, it stays quiet about that suggestion for 30 minutes whatever you choose here.\n\n• Once per kind: at most one "cheaper" and one "stronger" suggestion per chat, unless the task changes a lot.\n• Every prompt: any prompt that does not fit.\n• Model changes only: skips effort-only suggestions like Medium to High.\n• Never: no questions, just a status line.', 'How often', [
+  const often = await pick($, 'How often can it speak up?\n\nA chat is one conversation. If you pick Keep, it stays quiet about that suggestion for 30 minutes whatever you choose here.\n\n• Once per kind: at most one "cheaper" and one "stronger" suggestion per chat, unless the task changes a lot.\n• Every prompt: any prompt that does not fit.\n• Never: no questions, just a status line.', 'How often', [
     ['once', 'Once per kind, per chat (Recommended)'],
     ['every', 'Every prompt that does not fit'],
-    ['model', 'Model changes only, not effort'],
     ['never', 'Never: status line only'],
   ] as const, DEFAULTS.often)
   const show = await pick($, 'How much should the box say?\n\nThe usage cost is how much of your limit re-reading the chat would use if you switched.', 'Detail', [
@@ -171,8 +184,14 @@ async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<S
     ['usage', 'Short: suggestion and usage cost'],
     ['short', 'Minimal: just the suggestion'],
   ] as const, 'all')
+  const warn = await pick($, 'Warn you when you switch models yourself?\n\nIf you change the model in a long chat, the new model has to re-read the whole chat first. This shows how much of your limit that takes, before Claude starts, and lets you switch back.', 'Switch alert', [
+    ['yes', 'Yes, warn me (Recommended)'],
+    ['no', 'No, just do it'],
+  ] as const, 'yes')
   const settings: Settings = {
     often,
+    scope,
+    warnSwitch: warn === 'yes',
     direction,
     showWhy: show === 'all',
     showPrice: show === 'all',
@@ -184,10 +203,11 @@ async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<S
 }
 
 function settingsLine(x: Settings): string {
-  const often = { every: "every prompt that doesn't fit", once: 'once per direction per session', model: 'only when a different model fits', never: 'never (status line only)' }[x.often]
+  const often = { every: "every prompt that doesn't fit", once: 'once per kind per chat', never: 'never (status line only)' }[x.often]
+  const scope = { both: 'model and effort', model: 'model only', effort: 'effort only' }[x.scope]
   const dir = { both: 'save and step up', save: 'save usage only', more: 'step up only' }[x.direction]
   const show = [x.showWhy && 'why', x.showPrice && 'price', x.showUsage && 'usage cost'].filter(Boolean).join(', ') || 'suggestion only'
-  return `Settings: speaks up ${often}; ${dir}; shows ${show}; ${x.mode === 'auto' ? 'switches on its own' : 'asks first'}. Change: /coach setup`
+  return `Settings: speaks up ${often}; ${dir}; changes ${scope}; shows ${show}; ${x.warnSwitch ? 'warns when you switch models' : 'no switch warning'}; ${x.mode === 'auto' ? 'switches on its own' : 'asks first'}. Change: /coach setup`
 }
 
 /** Per limit window, readings of how many points of it one list-price dollar took; the last ones kept. */
@@ -352,7 +372,8 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   if (cfg.often === 'never') return
   if (cfg.direction === 'save' && !isDown) return
   if (cfg.direction === 'more' && isDown) return
-  if (cfg.often === 'model' && !isModelChange) return
+  if (cfg.scope === 'model' && !isModelChange) return
+  if (cfg.scope === 'effort' && isModelChange) return
   const dir = isDown ? 'down' : 'up'
   if (cfg.often === 'once') {
     // Once per direction per session, unless the task is a different size from last time.
@@ -407,6 +428,56 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   if (a.commands.includes('/effort ultracode off')) st.isSessionUltracode = false
   st.override = a.target
   st.lastLine = `Switched to ${a.to}.`
+}
+
+/**
+ * You switched models yourself and the chat is long: say what the re-read costs before Claude starts.
+ * Returns true when it asked, so the prompt gets no second box.
+ */
+async function warnOnSwitch($: EngineInterface, st: State, prevModel: string, prevEffort: string | undefined, model: string): Promise<boolean> {
+  const cfg = (await readSettings($)) ?? DEFAULTS
+  const was = family(prevModel)
+  const now = family(model)
+  if (!cfg.warnSwitch || !was || !now || was === now) return false
+  let u: Usage | undefined
+  try {
+    u = await $.session.usage()
+  } catch {
+    u = undefined
+  }
+  const tokens = u?.context.tokens ?? 0
+  if (tokens < MIN_WARN_TOKENS) return false
+  const name = (f: string) => f.charAt(0).toUpperCase() + f.slice(1)
+  const cost = await rereadText($, st, u, rereadUsd(now, tokens), tokens)
+  const stay = `Continue on ${name(now)}`
+  const back = `Switch back to ${name(was)}`
+  let answer: string
+  try {
+    answer = await $.ui.ask(`You switched from ${name(was)} to ${name(now)} in a long chat. ${name(now)} has to re-read the whole chat first, which takes ${cost}. Continue?`, {
+      header: 'Model switch',
+      options: [stay, back],
+    })
+  } catch {
+    return false
+  }
+  if (answer !== back) return true
+  const effort: Advice['target']['effort'] = ['low', 'medium', 'high', 'xhigh', 'max'].includes(prevEffort ?? '')
+    ? (prevEffort as Advice['target']['effort'])
+    : 'medium'
+  const target = { family: was, effort }
+  st.override = target
+  st.toRun = {
+    direction: 'mixed',
+    line: '',
+    commands: [`/model ${was}`, `/effort ${effort}`],
+    key: 'switch-back',
+    target,
+    to: `${name(was)} ${effort}`,
+    from: name(now),
+    cost: '',
+  }
+  st.lastLine = `Switched back to ${name(was)}.`
+  return true
 }
 
 export const register: Register = on => {
@@ -492,10 +563,20 @@ export const register: Register = on => {
       }
       return
     }
+    const prevModel = st.lastModel
+    const prevEffort = st.lastEffort
     if (typeof e.effort === 'string') st.lastEffort = e.effort
     st.lastModel = e.model
+    let isWarned = false
+    if (e.index === 0 && prevModel && !st.override && !st.isPaused) {
+      try {
+        isWarned = await warnOnSwitch($, st, prevModel, prevEffort, e.model)
+      } catch {
+        // never get in the way of a turn
+      }
+    }
     const p = st.pending
-    if (e.index === 0 && p && !p.isAsked && !st.isPaused) {
+    if (e.index === 0 && p && !p.isAsked && !st.isPaused && !isWarned) {
       p.isAsked = true
       try {
         await decide($, st, e.model, typeof e.effort === 'string' ? e.effort : undefined, p)

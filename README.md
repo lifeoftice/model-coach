@@ -59,19 +59,21 @@ If Ultracode starts a workflow (many agents) for a task one agent can handle, it
 
 ## Setup
 
-The first time it has something to say, model-coach explains that switching models mid-chat makes the new model re-read the whole chat (which uses plan usage, and in a long chat can cost more than it saves, so it stays quiet about going cheaper then), then asks four questions:
+The first time it has something to say, model-coach explains that switching models mid-chat makes the new model re-read the whole chat (which uses plan usage, and in a long chat can cost more than it saves, so it stays quiet about going cheaper then), then asks six questions:
 
 - **What to look for:** cheaper and stronger (default), only cheaper, or only stronger.
+- **What it may change:** model and effort (default), model only, or effort only.
 - **Switching:** ask with a Switch / Keep box (default), or switch on its own and show a pop-up.
-- **How often:** once per kind per chat (default), every prompt that doesn't fit, model changes only, or never (status line only). Keep silences that suggestion for 30 minutes whatever you pick.
+- **How often:** once per kind per chat (default), every prompt that doesn't fit, or never (status line only). Keep silences that suggestion for 30 minutes whatever you pick.
 - **Detail:** full (reason, price, usage cost; default), suggestion and usage cost, or just the suggestion.
+- **Switch alert:** when you change the model yourself in a long chat (30k+ tokens), it shows what the re-read costs in plan usage before Claude starts, and lets you switch back (default on).
 
 Change them any time with `/coach setup`.
 
 ## Commands
 
 - `/coach`: shows your settings, plan, usage figures, the last suggestion and the ladder.
-- `/coach setup`: runs the four setup questions again.
+- `/coach setup`: runs the setup questions again.
 - `/coach off` or `/coach on`: pauses or resumes it for this session.
 
 ## Install
