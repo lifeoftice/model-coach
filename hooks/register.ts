@@ -125,11 +125,14 @@ type Settings = {
   showWhy: boolean
   showPrice: boolean
   showUsage: boolean
+  /** Full box the first time a kind of switch comes up, then the short line. */
+  fullOnce: boolean
   /** ask: Switch / Keep box; auto: switch on its own and say so. */
   mode: 'ask' | 'auto'
 }
 
-const DEFAULTS: Settings = { often: 'once', scope: 'both', warnSwitch: true, direction: 'both', showWhy: true, showPrice: true, showUsage: true, mode: 'ask' }
+const DEFAULTS: Settings = { often: 'once', scope: 'both', warnSwitch: true, direction: 'both', showWhy: true, showPrice: true, showUsage: true, fullOnce: true, mode: 'ask' }
+const SEEN_KEY = 'seenSwitches'
 const SETTINGS_KEY = 'settings2' // settings2: a fresh start after 0.8.0 added questions
 
 async function readSettings($: EngineInterface): Promise<Settings | undefined> {
@@ -155,36 +158,37 @@ async function pick<T extends string>($: EngineInterface, question: string, head
 async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<Settings> {
   const plan = st.plan ? ` You're on ${PLAN_NAME[st.plan]}.` : ''
   const intro = isFirst
-    ? 'model-coach checks each prompt before Claude starts and suggests a different model or effort when yours is a poor fit.' +
+    ? 'ONE-TIME SETUP: 6 questions, asked only once. Change them later with /coach setup.\n\nmodel-coach checks each prompt before Claude starts and suggests a different model or effort when yours is a poor fit.' +
       plan +
       '\n\nOne thing to know: switching models in the middle of a chat makes the new model re-read the whole chat once, and that uses plan usage. In a long chat that can cost more than switching saves, so model-coach stays quiet about going cheaper when that is the case.' +
-      '\n\nSix quick questions. Change them any time with /coach setup.\n\n'
+      '\n\n'
     : ''
-  const direction = await pick($, `${intro}What should it look for?\n\n• Cheaper: the task is simple, so a smaller model does it for less of your usage.\n• Stronger: the task is hard, so a bigger model or more thinking gives a better result.`, 'Look for', [
+  const direction = await pick($, `${intro}Setup 1 of 6 · What should it look for?\n\n• Cheaper: the task is simple, so a smaller model does it for less of your usage.\n• Stronger: the task is hard, so a bigger model or more thinking gives a better result.`, '1/6 Look for', [
     ['both', 'Both (Recommended)'],
     ['save', 'Only cheaper: save usage'],
     ['more', 'Only stronger: better results'],
   ] as const, DEFAULTS.direction)
-  const scope = await pick($, 'What may it suggest changing?\n\n• The model: for example Sonnet to Opus.\n• The effort: how hard the model thinks, for example Medium to High. Same price per token, more or less thinking.', 'Change', [
+  const scope = await pick($, 'Setup 2 of 6 · What may it suggest changing?\n\n• The model: for example Sonnet to Opus.\n• The effort: how hard the model thinks, for example Medium to High. Same price per token, more or less thinking.', '2/6 Change', [
     ['both', 'Model and effort (Recommended)'],
     ['model', 'Model only'],
     ['effort', 'Effort only'],
   ] as const, DEFAULTS.scope)
-  const mode = await pick($, 'When it finds a better fit, what should it do?\n\n• Ask first: a Switch / Keep box appears before Claude starts. You decide every time.\n• Switch for me: it switches by itself and shows a small pop-up saying what it did. No interruption, but no chance to say no.', 'Switching', [
+  const mode = await pick($, 'Setup 3 of 6 · When it finds a better fit, what should it do?\n\n• Ask first: a Switch / Keep box appears before Claude starts. You decide every time.\n• Switch for me: it switches by itself and shows a small pop-up saying what it did. No interruption, but no chance to say no.', '3/6 Switch', [
     ['ask', 'Ask me first (Recommended)'],
     ['auto', 'Switch for me and tell me'],
   ] as const, DEFAULTS.mode)
-  const often = await pick($, 'How often can it speak up?\n\nA chat is one conversation. If you pick Keep, it stays quiet about that suggestion for 30 minutes whatever you choose here.\n\n• Once per kind: at most one "cheaper" and one "stronger" suggestion per chat, unless the task changes a lot.\n• Every prompt: any prompt that does not fit.\n• Never: no questions, just a status line.', 'How often', [
+  const often = await pick($, 'Setup 4 of 6 · How often can it speak up?\n\nA chat is one conversation. If you pick Keep, it stays quiet about that suggestion for 30 minutes whatever you choose here.\n\n• Once per kind: at most one "cheaper" and one "stronger" suggestion per chat, unless the task changes a lot.\n• Every prompt: any prompt that does not fit.\n• Never: no questions, just a status line.', '4/6 Often', [
     ['once', 'Once per kind, per chat (Recommended)'],
     ['every', 'Every prompt that does not fit'],
     ['never', 'Never: status line only'],
   ] as const, DEFAULTS.often)
-  const show = await pick($, 'How much should the box say?\n\nThe usage cost is how much of your limit re-reading the chat would use if you switched.', 'Detail', [
-    ['all', 'Full: reason, price and usage cost (Recommended)'],
-    ['usage', 'Short: suggestion and usage cost'],
+  const show = await pick($, 'Setup 5 of 6 · How much should the box say?\n\nThe usage cost is how much of your limit re-reading the chat would use if you switched.', '5/6 Detail', [
+    ['once', 'Full the first time, then short (Recommended)'],
+    ['all', 'Always full: reason, price and usage cost'],
+    ['usage', 'Always short: suggestion and usage cost'],
     ['short', 'Minimal: just the suggestion'],
-  ] as const, 'all')
-  const warn = await pick($, 'Warn you when you switch models yourself?\n\nIf you change the model in a long chat, the new model has to re-read the whole chat first. This shows how much of your limit that takes, before Claude starts, and lets you switch back.', 'Switch alert', [
+  ] as const, 'once')
+  const warn = await pick($, 'Setup 6 of 6 · Warn you when you switch models yourself?\n\nIf you change the model in a long chat, the new model has to re-read the whole chat first. This shows how much of your limit that takes, before Claude starts, and lets you switch back.', '6/6 Alert', [
     ['yes', 'Yes, warn me (Recommended)'],
     ['no', 'No, just do it'],
   ] as const, 'yes')
@@ -193,8 +197,9 @@ async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<S
     scope,
     warnSwitch: warn === 'yes',
     direction,
-    showWhy: show === 'all',
-    showPrice: show === 'all',
+    showWhy: show === 'all' || show === 'once',
+    showPrice: show === 'all' || show === 'once',
+    fullOnce: show === 'once',
     showUsage: show !== 'short',
     mode,
   }
@@ -206,7 +211,7 @@ function settingsLine(x: Settings): string {
   const often = { every: "every prompt that doesn't fit", once: 'once per kind per chat', never: 'never (status line only)' }[x.often]
   const scope = { both: 'model and effort', model: 'model only', effort: 'effort only' }[x.scope]
   const dir = { both: 'save and step up', save: 'save usage only', more: 'step up only' }[x.direction]
-  const show = [x.showWhy && 'why', x.showPrice && 'price', x.showUsage && 'usage cost'].filter(Boolean).join(', ') || 'suggestion only'
+  const show = [x.showWhy && (x.fullOnce ? 'full first time, then short' : 'why'), x.showPrice && 'price', x.showUsage && 'usage cost'].filter(Boolean).join(', ') || 'suggestion only'
   return `Settings: speaks up ${often}; ${dir}; changes ${scope}; shows ${show}; ${x.warnSwitch ? 'warns when you switch models' : 'no switch warning'}; ${x.mode === 'auto' ? 'switches on its own' : 'asks first'}. Change: /coach setup`
 }
 
@@ -382,7 +387,10 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   }
   st.asked.set(dir, v.tier)
 
-  const line = cfg.showWhy ? a.line : a.line.replace(/ \([^)]*\)/, '')
+  const seen = ((await $.store.get(SEEN_KEY)) as string[] | undefined) ?? []
+  const isRepeat = cfg.fullOnce && seen.includes(a.key)
+  if (!seen.includes(a.key)) await $.store.set(SEEN_KEY, [...seen, a.key])
+  const line = cfg.showWhy && !isRepeat ? a.line : a.line.replace(/ \([^)]*\)/, '')
   const parts: string[] = []
   if (cfg.showPrice) parts.push(`${a.to} costs ${a.cost.replace(' the price per token', ' per token')}`)
   if (cfg.showUsage && isModelChange && tokens > 0) {
@@ -401,7 +409,7 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   const isNoteSeen = (await $.store.get(NOTE_KEY)) === true
   const note = isNoteSeen
     ? ''
-    : '\n\nGood to know: if you switch, Claude answers on the new model right away. The model name at the bottom catches up when this reply finishes.'
+    : '\n\nGOOD TO KNOW (this note only shows once): if you switch, Claude uses the new model right away. While it works, the model name at the bottom still shows the old one. It updates when the reply finishes.'
 
   const switchLabel = `Switch to ${a.to}`
   const keepLabel = `Keep ${a.from}`
