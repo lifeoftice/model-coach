@@ -1,0 +1,160 @@
+// Pure logic: no I/O, safe to unit-test, cheap on every prompt.
+//
+// 1. classify(prompt) puts the task on a five-rung ladder (or abstains when unsure).
+// 2. compare(current setup, rung) says whether to move up, down, or stay.
+//
+// Keyword rules are merged from the open-source routers this was checked against:
+//   lsps9150414/claude-code-effort-suggest, mustafa-hidiroglu/claude-code-prompt-router,
+//   Qcko/claude-code-effort-router, nobodyohm-web/claude-code-model-router.
+// Rung choices follow the Claude docs: Fable starts at `high`; Opus 5.5, Sonnet 5.5
+// and Haiku 5.5 default to `medium`; `max` is for the rare task where cost doesn't matter.
+
+export type Family = 'haiku' | 'sonnet' | 'opus' | 'fable'
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export type Rung = { tier: 1 | 2 | 3 | 4 | 5; family: Family; effort: Effort; label: string }
+
+/** The ladder, cheapest first. Each rung is the cheapest setup that does that kind of task well. */
+export const LADDER: Readonly<Record<Rung['tier'], Rung>> = {
+  1: { tier: 1, family: 'haiku', effort: 'medium', label: 'quick op' },
+  2: { tier: 2, family: 'sonnet', effort: 'medium', label: 'light task' },
+  3: { tier: 3, family: 'opus', effort: 'medium', label: 'standard build' },
+  4: { tier: 4, family: 'opus', effort: 'high', label: 'tricky work' },
+  5: { tier: 5, family: 'fable', effort: 'high', label: 'hard problem' },
+}
+
+type Rule = { tier: Rung['tier']; why: string; re: RegExp; maxLen?: number }
+
+// Checked from the top tier down; the highest tier that matches wins.
+const RULES: readonly Rule[] = [
+  // 5: Fable high
+  { tier: 5, why: 'architecture', re: /\bsystem design\b|\bre-?architect\w*\b|\b(?:re)?design(?:ing)? (?:the |a |an |our |my )?(?:whole |entire |new )?(?:system|architecture|platform|backend|infrastructure)\b|\barchitecture (?:plan|overhaul|change|decision)s?\b/i },
+  { tier: 5, why: 'hard bug hunt', re: /\broot[- ]cause\b|\brace conditions?\b|\bdeadlocks?\b|\bmemory leaks?\b|\bheisenbug\b|\bflaky\b|\bintermittent(?:ly)?\b|\bsegfaults?\b|\bcore dump\b|\bbisect\b/i },
+  { tier: 5, why: 'keeps failing', re: /\b(?:failed|failing|broken|crash\w*|erroring)\s+(?:again|still)\b|\bstill (?:broken|failing|not working|crashing)\b|\bdidn'?t (?:work|fix|help)\b|\bsame (?:error|bug|issue|problem)\b|\b(?:third|another|one more) (?:time|attempt|try)\b|\bkeeps? (?:failing|breaking|crashing)\b/i },
+  { tier: 5, why: 'big build', re: /\bfrom scratch\b|\bend[- ]to[- ]end\b|\bproduction[- ]ready\b|\bbuild (?:me )?(?:a|an|the) (?:full|whole|entire|complete) \w+/i },
+  { tier: 5, why: 'codebase-wide change', re: /\bmigrat(?:e|ion)\b[^.\n]{0,40}\b(?:to|from|database|framework|stack)\b|\bcodebase[- ]wide\b|\bacross the (?:whole|entire) (?:codebase|repo|project|app)\b|\bsystem-?wide\b|\bmonorepo\b/i },
+  { tier: 5, why: 'deep reasoning', re: /\bprove\b|\bformal(?:ly)? verif\w*\b|\bliterature review\b|\bdue diligence\b|\bdeep research\b|\bthreat model\b/i },
+
+  // 4: Opus high
+  { tier: 4, why: 'debugging', re: /\bdebug\w*\b|\binvestigat\w*\b|\bstack ?trace\b|\bwhy (?:is|does|do|did|isn'?t|doesn'?t|won'?t|can'?t)\b[^?\n]{0,60}\b(?:fail|crash|break|error|work|load|render|show)\w*|\bnot working\b|\bthrows?\b|\bexception\b|\b(?:500|404|401|403) error\b/i },
+  { tier: 4, why: 'refactor or review', re: /\brefactor\w*\b|\b(?:code )?review\b|\baudit\b|\bclean ?up the (?:code|codebase)\b|\brestructur\w*\b|\breorganiz\w*\b/i },
+  { tier: 4, why: 'security or performance', re: /\bsecur\w*\b|\bvulnerab\w*\b|\bperformance\b|\boptimi[sz]\w*\b|\bspeed up\b|\bslow\b/i },
+  { tier: 4, why: 'auth, payments or data', re: /\bauth\w*\b|\blog ?in\b|\bsign ?up\b|\bpayments?\b|\bstripe\b|\bcheckout\b|\bdatabase\b|\bschema\b|\bwebhooks?\b|\bintegrat\w*\b/i },
+  { tier: 4, why: 'design a feature', re: /\b(?:plan|design|spec)(?:ning)? (?:out )?(?:the |a |an |how )\b|\btrade-?offs?\b|\bapproach(?:es)? for\b/i },
+
+  // 3: Opus medium
+  { tier: 3, why: 'building', re: /\b(?:build|implement|create|add|make|write|code|set ?up|wire ?up)\b[^.\n]{0,40}\b(?:page|component|feature|section|form|endpoint|api|route|function|script|app|site|website|modal|button|navbar|footer|hero|layout|test|hook|cron|bot|tool)s?\b/i },
+  { tier: 3, why: 'fixing a bug', re: /\bfix\w*\b[^.\n]{0,30}\b(?:bug|issue|error|layout|styling|style|css|broken)\b|\bbug\b/i },
+  { tier: 3, why: 'changing code', re: /\b(?:update|change|modify|tweak|restyle|redesign)\b[^.\n]{0,40}\b(?:page|component|layout|styles?|css|design|code|function|section|ui)\b|\bdeploy\w*\b|\bresponsive\b|\bmobile view\b/i },
+
+  // 2: Sonnet medium
+  { tier: 2, why: 'explain or summarize', re: /\bexplain\b|\bsummari[sz]\w*\b|\btl;?dr\b|\bwalk me through\b|\bhow (?:does|do) (?:this|that|it|the)\b|\bwhat (?:does|is|are) (?:this|that|the)\b/i },
+  { tier: 2, why: 'advice or ideas', re: /\bideas?\b|\bsuggestions?\b|\btips?\b|\badvice\b|\brecommend\w*\b|\bimprove (?:my|the|our)\b|\bwhat should i\b|\bany thoughts\b|\bshould i\b|\bcompare\b|\bpros and cons\b/i },
+  { tier: 2, why: 'writing', re: /\b(?:write|draft|rewrite|edit|proofread|polish)\b[^.\n]{0,30}\b(?:copy|email|caption|post|bio|blurb|headline|description|text|message|paragraph|reply)\b/i },
+  { tier: 2, why: 'transform data', re: /\bconvert\b[^.\n]{0,30}\bto (?:json|csv|yaml|markdown|table)\b|\btranslate\b|\bclassify\b|\bextract\b|\bparse\b/i },
+
+  // 1: Haiku
+  { tier: 1, why: 'tidy-up', re: /\btypos?\b|\bspelling\b|\brename\b|\breformat\b|\bformat (?:this|the)\b|\blint\b|\bprettier\b|\bbump (?:the )?version\b/i },
+  { tier: 1, why: 'lookup', re: /\bwhere (?:is|are|does|do)\b|\bwhich file\b|\bfind (?:the|all|where|every)\b|\blist (?:the|all|every|my)\b|\blook for\b|\bshow me\b/i, maxLen: 200 },
+  { tier: 1, why: 'shell or git', re: /^\s*(?:git|npm|pnpm|yarn|bun|ls|cd|cat|mkdir|rm|mv|cp|brew|pip|make)\b|\bcommit (?:this|these|it|the changes)\b|\b(?:push|pull) (?:it|this|the)\b|\brun (?:the )?(?:tests?|build|lint|dev server)\b/i, maxLen: 200 },
+]
+
+export type Verdict = { rung: Rung; why: string[] }
+
+/** The rung this prompt needs, or undefined when there's no clear signal (we then stay quiet). */
+export function classify(raw: string): Verdict | undefined {
+  const text = raw.trim()
+  if (!text) return undefined
+  const scanned = text.length > 4000 ? text.slice(0, 3000) + '\n' + text.slice(-1000) : text
+
+  let tier: Rung['tier'] | undefined
+  const why: string[] = []
+  for (const r of RULES) {
+    if (r.maxLen !== undefined && text.length > r.maxLen) continue
+    if (tier !== undefined && r.tier < tier) break
+    if (r.re.test(scanned)) {
+      tier = r.tier
+      why.push(r.why)
+    }
+  }
+
+  // Size signals (after Qcko's router): lots of files, steps or text means more work.
+  const fileRefs = (text.match(/@[\w./-]+|\b[\w-]+\.(?:ts|tsx|js|jsx|py|go|rs|rb|java|css|html|sql|swift|kt)\b/g) ?? []).length
+  const steps = (text.match(/^\s*(?:\d+[.)]|[-*])\s+/gm) ?? []).length
+  const bump = (fileRefs >= 3 ? 1 : 0) + (steps >= 4 ? 1 : 0) + (text.length >= 1500 ? 1 : 0)
+  if (bump > 0) {
+    if (tier === undefined) tier = 3
+    if (tier < 4) {
+      tier = Math.min(4, tier + bump) as Rung['tier']
+      why.push(fileRefs >= 3 ? 'several files' : steps >= 4 ? 'many steps' : 'long brief')
+    }
+  }
+
+  return tier === undefined ? undefined : { rung: LADDER[tier], why }
+}
+
+/** The keyword Claude Code treats as a one-prompt Ultracode opt-in, unless backticked. */
+export function asksUltracode(text: string): boolean {
+  return /(?<!`)\bultracode\b(?!`)/i.test(text)
+}
+
+export type Setup = { model: string; effort?: string; isUltracode: boolean }
+
+export function family(model: string): Family | undefined {
+  const m = /\b(haiku|sonnet|opus|fable|mythos)\b|(haiku|sonnet|opus|fable|mythos)/i.exec(model)
+  const name = (m?.[1] ?? m?.[2])?.toLowerCase()
+  return name === 'mythos' ? 'fable' : (name as Family | undefined)
+}
+
+const MODEL_RANK: Record<Family, number> = { haiku: 0, sonnet: 1, opus: 2, fable: 3 }
+const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+function effortOf(s: Setup): Effort {
+  const e = s.effort as Effort | undefined
+  return e && EFFORTS.includes(e) ? e : 'medium' // the default on every current model
+}
+
+export type Advice = {
+  direction: 'up' | 'down' | 'mixed'
+  line: string
+  commands: string[]
+  key: string
+}
+
+const NAME: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
+
+/** What to switch to, or undefined when the current setup already fits. */
+export function compare(s: Setup, v: Verdict): Advice | undefined {
+  const have = family(s.model)
+  if (!have) return undefined // unknown model: don't guess
+  const want = v.rung
+  const effort = effortOf(s)
+
+  const modelGap = MODEL_RANK[want.family] - MODEL_RANK[have]
+  const effortGap = EFFORTS.indexOf(want.effort) - EFFORTS.indexOf(effort)
+  const ultracodeExtra = s.isUltracode && !v.why.includes('big build')
+  if (modelGap === 0 && effortGap === 0 && !ultracodeExtra) return undefined
+
+  const commands: string[] = []
+  if (ultracodeExtra) commands.push('/effort ultracode off')
+  if (modelGap !== 0) commands.push(`/model ${want.family}`)
+  if (effortGap !== 0 || modelGap !== 0) commands.push(`/effort ${want.effort}`)
+
+  const isUp = modelGap > 0 || (modelGap === 0 && effortGap > 0)
+  const isDown = modelGap < 0 || (modelGap === 0 && effortGap < 0) || ultracodeExtra
+  const direction = isUp && !isDown ? 'up' : isDown && !isUp ? 'down' : 'mixed'
+
+  const now = `${NAME[have]} ${effort}${s.isUltracode ? ' + Ultracode' : ''}`
+  const target = `${NAME[want.family]} ${want.effort}`
+  const task = `${want.label}${v.why.length ? ` (${v.why.join(', ')})` : ''}`
+  const line =
+    modelGap === 0 && effortGap === 0
+      ? `Ultracode is overkill for this ${task}: one agent on ${target} is enough.`
+      : direction === 'up'
+        ? `${now} is too light for this ${task}. Best fit: ${target}.`
+        : direction === 'down'
+          ? `${now} is more than this ${task} needs. Best fit: ${target}.`
+          : `${now} doesn't fit this ${task}. Best fit: ${target}.`
+
+  return { direction, line, commands, key: `${now}>${target}` }
+}

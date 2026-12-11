@@ -1,0 +1,69 @@
+# model-coach
+
+A Claude Code mod that does a quick check on each prompt before it runs. It works out what kind of task it is, picks the model and effort that fit, and tells you when you're on the wrong one. It suggests going up when the task needs more and down when you're overpaying. It never blocks a prompt or switches anything for you.
+
+## The ladder
+
+| Task | Examples | Best fit |
+|---|---|---|
+| Quick op | typo, rename, git, "where is X", run the tests | Haiku medium |
+| Light task | explain, summarize, ideas and advice, write an email or copy | Sonnet medium |
+| Standard build | add a page, form or component, fix a layout bug, change styling | Opus medium |
+| Tricky work | debugging, refactors, code review, auth, payments, database, performance | Opus high |
+| Hard problem | architecture, root-cause hunts, "still broken" loops, full builds from scratch, migrations | Fable high |
+
+Lots of files, many numbered steps or a long brief bumps a task up a rung. When a prompt gives no clear signal ("thanks!"), it stays quiet.
+
+## What it says
+
+- **Sonnet high on "add a contact form":** Sonnet high is too light for this standard build. Best fit: Opus medium. Switch: `/model opus` then `/effort medium`
+- **Opus xhigh on "debug why images aren't loading":** Opus xhigh is more than this tricky work needs. Best fit: Opus high. Switch: `/effort high`
+- **Sonnet medium on "git status":** best fit is Haiku medium.
+- **Sonnet on "find the root cause of this memory leak":** best fit is Fable high.
+- **Opus medium on "refactor the API client":** best fit is Opus high.
+- **Fable + Ultracode on "how can I improve my website?":** best fit is Sonnet medium, with Ultracode off.
+
+The suggestion shows as a pop-up. Claude also starts its reply with it, so you see it on your phone and in the desktop app too. The status line always shows the best fit for your last prompt. The same suggestion won't repeat within 5 minutes.
+
+If Ultracode starts a workflow (many agents) for a task one agent can handle, it warns you so you can press Esc.
+
+## Commands
+
+- `/coach`: shows your current setup, the last suggestion and the ladder.
+- `/coach off` or `/coach on`: pauses or resumes it for this session.
+
+## Install
+
+At the prompt of a Claude Code terminal session:
+
+```
+/plugin install model-coach --marketplace lifeoftice/model-coach
+```
+
+Answer `y` to add the marketplace, then press Enter to pick the user scope. It's active straight away, and in every session after that.
+
+Or from a shell:
+
+```bash
+claude plugin install model-coach --marketplace lifeoftice/model-coach
+```
+
+In the Claude desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, then **Add marketplace** and enter `lifeoftice/model-coach`, then **Add plugin**.
+
+## How it decides
+
+It runs a local keyword check with no network calls and no extra model calls, so it adds no cost. The rules are merged from these open-source routers:
+
+- [claude-code-effort-suggest](https://github.com/lsps9150414/claude-code-effort-suggest)
+- [claude-code-prompt-router](https://github.com/mustafa-hidiroglu/claude-code-prompt-router)
+- [claude-code-effort-router](https://github.com/Qcko/claude-code-effort-router)
+- [claude-code-model-router](https://github.com/nobodyohm-web/claude-code-model-router)
+
+The ladder follows Claude's docs:
+- Fable starts at high effort.
+- Opus, Sonnet and Haiku default to medium.
+- Max effort is for rare tasks where cost doesn't matter, so it is never the best fit.
+
+The model comes from the session. The effort comes from each request as it goes out.
+
+It's a heuristic. Treat a suggestion as a nudge, not a rule.
