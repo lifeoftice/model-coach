@@ -8,6 +8,11 @@ const COOLDOWN_MS = 5 * 60 * 1000
 /** Prompts a person typed: the terminal, Remote Control (phone/web) and the desktop app (an SDK host). */
 const PERSON: ReadonlySet<string> = new Set(['composer', 'bridge', 'sdk'])
 
+/** Drops app-added <system-reminder> blocks so only what the person typed is classified. */
+function stripReminders(text: string): string {
+  return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+}
+
 export const register: Register = on => {
   // Module state: starts over on reload, which at worst repeats one suggestion.
   let isPaused = false
@@ -75,8 +80,9 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     if (isPaused || e.command || e.isMeta || !PERSON.has(e.origin.kind)) return next(e)
     try {
-      const verdict = classify(e.text)
-      const isKeyword = asksUltracode(e.text)
+      const text = stripReminders(e.text)
+      const verdict = classify(text)
+      const isKeyword = asksUltracode(text)
       pending = { verdict, isKeyword, isTold: false }
       if (!verdict) {
         $.ui.status(undefined)
@@ -93,6 +99,22 @@ export const register: Register = on => {
     } catch {
       return next(e) // never get in the way of a prompt
     }
+  })
+
+  // Backup for prompts that skip prompt.submit, such as the message that opens a new
+  // desktop-app session: check at the start of the turn instead (toast and status only).
+  on('turn.start', async ($, e, next) => {
+    if (isPaused || e.agentId || pending || !e.text.trim()) return next(e)
+    try {
+      const text = stripReminders(e.text)
+      const verdict = classify(text)
+      const isKeyword = asksUltracode(text)
+      pending = { verdict, isKeyword, isTold: false }
+      if (verdict) pending.isTold = (await check($, verdict, isKeyword)) !== undefined
+    } catch {
+      // never get in the way of a turn
+    }
+    return next(e)
   })
 
   // The first request of each main turn carries the real effort; keep it for the next check.
