@@ -130,7 +130,7 @@ type Settings = {
 }
 
 const DEFAULTS: Settings = { often: 'once', scope: 'both', warnSwitch: true, direction: 'both', showWhy: true, showPrice: true, showUsage: true, mode: 'ask' }
-const SETTINGS_KEY = 'settings'
+const SETTINGS_KEY = 'settings2' // settings2: a fresh start after 0.8.0 added questions
 
 async function readSettings($: EngineInterface): Promise<Settings | undefined> {
   const raw = await $.store.get(SETTINGS_KEY)
