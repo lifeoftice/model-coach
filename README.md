@@ -1,6 +1,6 @@
 # model-coach
 
-A Claude Code mod that does a quick check on each prompt before it runs. It works out what kind of task it is, picks the model and effort that fit, and tells you when you're on the wrong one. It suggests going up when the task needs more and down when you're overpaying. It never blocks a prompt or switches anything for you.
+A Claude Code mod that does a quick check on each prompt before it runs. It works out what kind of task it is, picks the model and effort that fit, and asks before Claude starts if you're on the wrong one. It suggests going up when the task needs more and down when you're overpaying. When your setup already fits, it says nothing.
 
 ## The ladder
 
@@ -23,7 +23,12 @@ Lots of files, many numbered steps or a long brief bumps a task up a rung. When 
 - **Opus medium on "refactor the API client":** best fit is Opus high.
 - **Fable + Ultracode on "how can I improve my website?":** best fit is Sonnet medium, with Ultracode off.
 
-The suggestion shows as a pop-up. Claude also starts its reply with it, so you see it on your phone and in the desktop app too. The status line always shows the best fit for your last prompt. The same suggestion won't repeat within 5 minutes.
+When the setup doesn't fit, a question box opens before Claude's first request, so nothing has been spent yet. It names the best fit and its price next to yours, with two buttons:
+
+- **Switch to Opus medium**: runs `/model` and `/effort` for you, and this prompt runs on the new setup.
+- **Keep Sonnet high**: the prompt runs as is, and it won't ask about the same switch again for 30 minutes.
+
+The status line always shows the best fit for your last prompt.
 
 If Ultracode starts a workflow (many agents) for a task one agent can handle, it warns you so you can press Esc.
 

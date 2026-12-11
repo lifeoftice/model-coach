@@ -119,6 +119,23 @@ export type Advice = {
   line: string
   commands: string[]
   key: string
+  /** Where it would switch to. */
+  target: { family: Family; effort: Effort }
+  /** Short labels for the two buttons, e.g. "Opus medium" and "Sonnet high". */
+  to: string
+  from: string
+  /** Price per token of the target next to the current model, e.g. "2× the price per token". */
+  cost: string
+}
+
+/** List price per million output tokens (input is in the same ratio), Dec 2026. */
+const PRICE: Record<Family, number> = { haiku: 0.5, sonnet: 10, opus: 20, fable: 40 }
+
+function costNote(have: Family, want: Family): string {
+  if (have === want) return 'same price per token'
+  const r = PRICE[want] / PRICE[have]
+  if (r >= 1) return `${r}× the price per token`
+  return `1/${Math.round(1 / r)} the price per token`
 }
 
 const NAME: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
@@ -156,5 +173,21 @@ export function compare(s: Setup, v: Verdict): Advice | undefined {
           ? `${now} is more than this ${task} needs. Best fit: ${target}.`
           : `${now} doesn't fit this ${task}. Best fit: ${target}.`
 
-  return { direction, line, commands, key: `${now}>${target}` }
+  return {
+    direction,
+    line,
+    commands,
+    key: `${now}>${target}`,
+    target: { family: want.family, effort: want.effort },
+    to: target,
+    from: now,
+    cost:
+      modelGap !== 0
+        ? costNote(have, want.family)
+        : effortGap > 0
+          ? 'same price per token, more thinking'
+          : effortGap < 0
+            ? 'same price per token, less thinking'
+            : 'one agent instead of many',
+  }
 }
