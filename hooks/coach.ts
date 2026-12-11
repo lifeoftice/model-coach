@@ -130,6 +130,38 @@ export type Advice = {
 
 /** List price per million output tokens (input is in the same ratio), Dec 2026. */
 const PRICE: Record<Family, number> = { haiku: 0.5, sonnet: 10, opus: 20, fable: 40 }
+/** List price per million input tokens, Dec 2026. */
+const PRICE_IN: Record<Family, number> = { haiku: 0.1, sonnet: 2, opus: 4, fable: 8 }
+
+/** A cache write costs 1.25x the input price; a cache read 0.1x. */
+const CACHE_WRITE = 1.25
+const CACHE_READ = 0.1
+/** A rough task: this many requests in one turn, each writing this many output tokens. */
+const TASK_REQUESTS = 8
+const TASK_OUTPUT_TOKENS = 1500
+
+/** What the new model pays to read the whole chat once, in US dollars at list price. */
+export function rereadUsd(want: Family, contextTokens: number): number {
+  return (contextTokens / 1e6) * PRICE_IN[want] * CACHE_WRITE
+}
+
+/** Rough list-price cost of one task on a model, given whether its cache already holds the chat. */
+function taskUsd(f: Family, contextTokens: number, isCacheWarm: boolean): number {
+  const c = contextTokens / 1e6
+  const first = c * PRICE_IN[f] * (isCacheWarm ? CACHE_READ : CACHE_WRITE)
+  const rest = (TASK_REQUESTS - 1) * c * PRICE_IN[f] * CACHE_READ
+  const output = TASK_REQUESTS * (TASK_OUTPUT_TOKENS / 1e6) * PRICE[f]
+  return first + rest + output
+}
+
+/**
+ * Whether moving to a cheaper model still saves money once it has re-read the chat.
+ * A long chat can make a cheaper model cost more for the task at hand.
+ */
+export function isCheaperWorthIt(have: Family, want: Family, contextTokens: number): boolean {
+  if (have === want) return true
+  return taskUsd(want, contextTokens, false) < taskUsd(have, contextTokens, true)
+}
 
 function costNote(have: Family, want: Family): string {
   if (have === want) return 'same price per token'

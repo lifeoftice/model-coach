@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { asksUltracode, classify, compare, type Advice, type Verdict } from './coach'
+import { asksUltracode, classify, compare, family, isCheaperWorthIt, rereadUsd, type Advice, type Verdict } from './coach'
 
 /** After "Keep", don't ask about the same switch again for this long. */
 const KEEP_QUIET_MS = 30 * 60 * 1000
@@ -28,6 +28,10 @@ type State = {
   override?: Advice['target']
   /** The switch to make last, once the turn is over. */
   toRun?: Advice
+  /** The tier asked about last in each direction; one ask per direction unless the task changes a lot. */
+  asked: Map<'up' | 'down', number>
+  /** The last usage reading, to learn how much of the 5-hour limit a dollar of usage takes. */
+  sample?: { usd: number; pct: number; resetsAt?: string }
 }
 
 /** Model ids as the desktop app's model picker lists them. */
@@ -84,6 +88,69 @@ async function run($: EngineInterface, line: string): Promise<void> {
   }
 }
 
+/** A tier gap this big counts as a new kind of task, so the same direction may be asked again. */
+const NEW_TASK_GAP = 2
+/** Readings of how many points of the 5-hour limit one dollar of usage took; the last ones kept. */
+const RATIOS_KEY = 'pctPerUsd'
+const RATIOS_KEPT = 20
+/** Only learn from stretches with at least this much usage, so rounding doesn't swamp the reading. */
+const MIN_SAMPLE_USD = 0.5
+const NOTE_KEY = 'seenLabelNote'
+
+type Usage = Awaited<ReturnType<EngineInterface['session']['usage']>>
+
+function fiveHour(u: Usage) {
+  return u.rateLimits.find(r => r.kind === 'five_hour')
+}
+
+/**
+ * Points of the 5-hour limit per dollar of usage, learned from this person's own sessions.
+ * Other sessions running at the same time push readings up, so a low reading is the truer one:
+ * this takes the lower quarter.
+ */
+async function pctPerUsd($: EngineInterface): Promise<number | undefined> {
+  const raw = await $.store.get(RATIOS_KEY)
+  const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number' && x > 0) : []
+  if (ratios.length < 2) return undefined
+  const sorted = [...ratios].sort((x, y) => x - y)
+  return sorted[Math.floor((sorted.length - 1) / 4)]
+}
+
+/** After each turn: compare usage with the last reading and keep what a dollar cost in limit points. */
+async function learn($: EngineInterface, st: State): Promise<void> {
+  const u = await $.session.usage()
+  const w = fiveHour(u)
+  const usd = u.cost?.usd
+  if (!w || usd === undefined) return
+  const prev = st.sample
+  const now = { usd, pct: w.percentUsed, resetsAt: w.resetsAt }
+  if (!prev || prev.resetsAt !== w.resetsAt) {
+    st.sample = now
+    return
+  }
+  const dUsd = usd - prev.usd
+  const dPct = w.percentUsed - prev.pct
+  // Too little usage since the last reading: keep adding up from it.
+  if (dUsd < MIN_SAMPLE_USD) return
+  st.sample = now
+  if (dPct <= 0) return
+  const raw = await $.store.get(RATIOS_KEY)
+  const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number') : []
+  await $.store.set(RATIOS_KEY, [...ratios, dPct / dUsd].slice(-RATIOS_KEPT))
+}
+
+/** "about 3% of your 5-hour limit", or dollars off a subscription, or tokens until it has learned. */
+async function rereadText($: EngineInterface, u: Usage, usd: number, tokens: number): Promise<string> {
+  const w = fiveHour(u)
+  const k = `${Math.max(1, Math.round(tokens / 1000))}k tokens`
+  if (!w) return `about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} (${k})`
+  const rate = await pctPerUsd($)
+  if (rate === undefined) return `${k} (it learns your plan's usage as you go)`
+  const pct = usd * rate
+  const shown = pct < 0.5 ? 'under 1%' : pct < 10 ? `about ${Math.round(pct * 2) / 2}%` : `about ${Math.round(pct)}%`
+  return `${shown} of your 5-hour limit (you're at ${Math.round(w.percentUsed)}%)`
+}
+
 /**
  * Asks before Claude starts: switch to the setup that fits, or keep going.
  * Says nothing when the current setup already fits.
@@ -100,11 +167,43 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   const keptAt = st.kept.get(a.key)
   if (keptAt !== undefined && now - keptAt < KEEP_QUIET_MS) return
 
+  // A model switch makes the new model read the whole chat once. Weigh that before asking.
+  const have = family(model)
+  const isModelChange = have !== undefined && have !== a.target.family
+  let u: Usage | undefined
+  try {
+    u = await $.session.usage()
+  } catch {
+    u = undefined
+  }
+  const tokens = u?.context.tokens ?? 0
+  const isDown = a.direction === 'down' || (a.direction === 'mixed' && a.cost.startsWith('1/'))
+  if (isModelChange && have && isDown && !isCheaperWorthIt(have, a.target.family, tokens)) {
+    $.ui.status(`coach: ${a.from} stays; this chat is long enough that switching costs more`)
+    return
+  }
+
+  // One ask per direction per session, unless the task is a different size from last time.
+  const dir = isDown ? 'down' : 'up'
+  const askedTier = st.asked.get(dir)
+  if (askedTier !== undefined && Math.abs(askedTier - v.tier) < NEW_TASK_GAP) return
+  st.asked.set(dir, v.tier)
+
+  let costLine = `(${a.to}: ${a.cost}.)`
+  if (isModelChange && u && tokens > 0) {
+    const reread = await rereadText($, u, rereadUsd(a.target.family, tokens), tokens)
+    costLine = `${a.to} costs ${a.cost.replace(' the price per token', ' per token')}, and re-reading this chat first takes ${reread}.`
+  }
+  const isNoteSeen = (await $.store.get(NOTE_KEY)) === true
+  const note = isNoteSeen
+    ? ''
+    : '\n\nGood to know: if you switch, Claude answers on the new model right away. The model name at the bottom catches up when this reply finishes.'
+
   const switchLabel = `Switch to ${a.to}`
   const keepLabel = `Keep ${a.from}`
   let answer: string
   try {
-    answer = await $.ui.ask(`${a.line} (${a.to}: ${a.cost}.) Switch before Claude starts?`, {
+    answer = await $.ui.ask(`${a.line} ${costLine} Switch before Claude starts?${note}`, {
       header: 'Model coach',
       options: [switchLabel, keepLabel],
     })
@@ -113,6 +212,7 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
     $.ui.toast(`model-coach: ${st.lastLine}`)
     return
   }
+  if (!isNoteSeen) await $.store.set(NOTE_KEY, true)
   // Anything but the switch button (Keep, or a typed message instead of a click) keeps the setup.
   if (answer !== switchLabel) {
     st.kept.set(a.key, now)
@@ -127,7 +227,13 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
 }
 
 export const register: Register = on => {
-  const st: State = { isPaused: false, isSessionUltracode: false, kept: new Map(), lastLine: 'No prompt checked yet.' }
+  const st: State = {
+    isPaused: false,
+    isSessionUltracode: false,
+    kept: new Map(),
+    asked: new Map(),
+    lastLine: 'No prompt checked yet.',
+  }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -224,6 +330,7 @@ export const register: Register = on => {
     const a = st.toRun
     st.toRun = undefined
     const result = await next(e)
+    if (!e.agentId) void learn($, st).catch(() => undefined)
     if (a) {
       // Not awaited: the app's prompt and the commands wait for the person and the idle session.
       void makeItLast($, a).catch(() => undefined)

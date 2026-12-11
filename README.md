@@ -28,6 +28,18 @@ When the setup doesn't fit, a question box opens before Claude's first request, 
 - **Switch to Opus medium**: runs `/model` and `/effort` for you, and this prompt runs on the new setup.
 - **Keep Sonnet high**: the prompt runs as is, and it won't ask about the same switch again for 30 minutes.
 
+After you switch, Claude answers on the new model right away. The model name at the bottom of the desktop app catches up when that reply finishes, after the app asks you to allow the change.
+
+### Switching mid-chat costs a re-read
+
+A new model has to read the whole chat once before it answers, because the cache of what's already been read belongs to the old model. The longer the chat, the more that costs. So model-coach:
+
+- shows that cost in the question. On a Claude plan it's shown as a share of your 5-hour limit, learned from your own usage over the first few sessions (until then it shows the chat's size in tokens). On an API key it's shown in dollars.
+- stays quiet about moving to a cheaper model when the re-read would cost more than the switch saves. In a long chat, Opus to Sonnet or Fable to Opus usually isn't worth it; Sonnet to Haiku nearly always is.
+- asks at most once per direction (up or down) per session, unless the next task is a very different size.
+
+Changing effort without changing model doesn't trigger a re-read in this estimate.
+
 The status line always shows the best fit for your last prompt.
 
 If Ultracode starts a workflow (many agents) for a task one agent can handle, it warns you so you can press Esc.
