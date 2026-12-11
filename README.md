@@ -59,12 +59,12 @@ If Ultracode starts a workflow (many agents) for a task one agent can handle, it
 
 ## Setup
 
-The first time it has something to say, model-coach asks four quick questions:
+The first time it has something to say, model-coach explains that switching models mid-chat makes the new model re-read the whole chat (which uses plan usage, and in a long chat can cost more than it saves, so it stays quiet about going cheaper then), then asks four questions:
 
-- **How often:** once per direction per session (default), every prompt that doesn't fit, only when a different model fits, or never (status line only).
-- **Which suggestions:** both saving usage and stepping up (default), or just one.
-- **What the box shows:** why, price and usage cost (default), just the usage cost, or just the suggestion.
-- **Switching:** ask with Switch / Keep (default), or switch on its own and tell you.
+- **What to look for:** cheaper and stronger (default), only cheaper, or only stronger.
+- **Switching:** ask with a Switch / Keep box (default), or switch on its own and show a pop-up.
+- **How often:** once per kind per chat (default), every prompt that doesn't fit, model changes only, or never (status line only). Keep silences that suggestion for 30 minutes whatever you pick.
+- **Detail:** full (reason, price, usage cost; default), suggestion and usage cost, or just the suggestion.
 
 Change them any time with `/coach setup`.
 

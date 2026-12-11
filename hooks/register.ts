@@ -144,30 +144,33 @@ async function pick<T extends string>($: EngineInterface, question: string, head
 
 /** The setup: four questions, saved for every session. Returns the settings chosen. */
 async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<Settings> {
-  const plan = st.plan ? `You're on ${PLAN_NAME[st.plan]}. ` : ''
+  const plan = st.plan ? ` You're on ${PLAN_NAME[st.plan]}.` : ''
   const intro = isFirst
-    ? `model-coach checks each prompt and suggests the model and effort that fit it. ${plan}Four quick questions to set it up; change them any time with /coach setup.\n\n`
+    ? 'model-coach checks each prompt before Claude starts and suggests a different model or effort when yours is a poor fit.' +
+      plan +
+      '\n\nOne thing to know: switching models in the middle of a chat makes the new model re-read the whole chat once, and that uses plan usage. In a long chat that can cost more than switching saves, so model-coach stays quiet about going cheaper when that is the case.' +
+      '\n\nFour quick questions. Change them any time with /coach setup.\n\n'
     : ''
-  const often = await pick($, `${intro}How often should it speak up?`, 'How often', [
-    ['once', 'Once per direction per session (Recommended)'],
-    ['every', "Every prompt that doesn't fit"],
-    ['model', 'Only when a different model fits'],
-    ['never', 'Never ask: status line only'],
-  ] as const, DEFAULTS.often)
-  const direction = await pick($, 'Which suggestions do you want?', 'Direction', [
-    ['both', 'Both: save usage and step up (Recommended)'],
-    ['save', 'Only when I could save usage'],
-    ['more', 'Only when the task needs more'],
+  const direction = await pick($, `${intro}What should it look for?\n\n• Cheaper: the task is simple, so a smaller model does it for less of your usage.\n• Stronger: the task is hard, so a bigger model or more thinking gives a better result.`, 'Look for', [
+    ['both', 'Both (Recommended)'],
+    ['save', 'Only cheaper: save usage'],
+    ['more', 'Only stronger: better results'],
   ] as const, DEFAULTS.direction)
-  const show = await pick($, 'What should the question box show?', 'Show', [
-    ['all', 'Why, price and usage cost (Recommended)'],
-    ['usage', 'Just the usage cost'],
-    ['short', 'Just the suggestion'],
-  ] as const, 'all')
-  const mode = await pick($, 'When a better fit is found, what should happen?', 'Switching', [
-    ['ask', 'Ask me with Switch / Keep (Recommended)'],
-    ['auto', 'Switch on its own and tell me'],
+  const mode = await pick($, 'When it finds a better fit, what should it do?\n\n• Ask first: a Switch / Keep box appears before Claude starts. You decide every time.\n• Switch for me: it switches by itself and shows a small pop-up saying what it did. No interruption, but no chance to say no.', 'Switching', [
+    ['ask', 'Ask me first (Recommended)'],
+    ['auto', 'Switch for me and tell me'],
   ] as const, DEFAULTS.mode)
+  const often = await pick($, 'How often can it speak up?\n\nA chat is one conversation. If you pick Keep, it stays quiet about that suggestion for 30 minutes whatever you choose here.\n\n• Once per kind: at most one "cheaper" and one "stronger" suggestion per chat, unless the task changes a lot.\n• Every prompt: any prompt that does not fit.\n• Model changes only: skips effort-only suggestions like Medium to High.\n• Never: no questions, just a status line.', 'How often', [
+    ['once', 'Once per kind, per chat (Recommended)'],
+    ['every', 'Every prompt that does not fit'],
+    ['model', 'Model changes only, not effort'],
+    ['never', 'Never: status line only'],
+  ] as const, DEFAULTS.often)
+  const show = await pick($, 'How much should the box say?\n\nThe usage cost is how much of your limit re-reading the chat would use if you switched.', 'Detail', [
+    ['all', 'Full: reason, price and usage cost (Recommended)'],
+    ['usage', 'Short: suggestion and usage cost'],
+    ['short', 'Minimal: just the suggestion'],
+  ] as const, 'all')
   const settings: Settings = {
     often,
     direction,
