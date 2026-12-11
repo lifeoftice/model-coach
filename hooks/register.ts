@@ -26,6 +26,13 @@ type State = {
   pending?: Pending
   /** What the person switched to this turn; applied to every step of the turn. */
   override?: Advice['target']
+  /** Commands that make the switch last, run once the turn is over. */
+  toRun?: string[]
+}
+
+/** Runs the switch commands in order, after the turn; never awaited by a hook. */
+async function runAll($: EngineInterface, commands: readonly string[]): Promise<void> {
+  for (const c of commands) await run($, c)
 }
 
 async function isUltracode($: EngineInterface, st: State, isKeyword: boolean): Promise<boolean> {
@@ -77,7 +84,9 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
     st.kept.set(a.key, now)
     return
   }
-  for (const c of a.commands) await run($, c)
+  // Running /model here would wait for this turn to end while the turn waits for this hook,
+  // so this turn switches by rewriting its requests, and the commands run once it is over.
+  st.toRun = a.commands
   if (a.commands.includes('/effort ultracode off')) st.isSessionUltracode = false
   st.override = a.target
   st.lastLine = `Switched to ${a.to}.`
@@ -175,9 +184,16 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('turn.complete', ($, e, next) => {
+  on('turn.complete', async ($, e, next) => {
     st.pending = undefined
     st.override = undefined
-    return next(e)
+    const commands = st.toRun
+    st.toRun = undefined
+    const result = await next(e)
+    if (commands) {
+      // Not awaited: the commands wait for the session to be idle.
+      void runAll($, commands).catch(() => undefined)
+    }
+    return result
   })
 }
