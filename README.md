@@ -39,7 +39,15 @@ A new model has to read the whole chat once before it answers, because the cache
   - **Pro and Max:** your session (5-hour) limit and your weekly limit, side by side.
   - **API key:** dollars at API prices.
 
-  It starts from a figure for your plan (measured on an Ultra plan in Dec 2026 and scaled for Pro and Max), then learns your own from each reply: it prices every reply from its token counts and watches how far your limit meters move. `/coach` shows the figures it's using and whether they're learned yet. They're estimates.
+  It starts from what a full limit window is worth in API dollars, from third-party measurements (Anthropic publishes only multiples of Pro):
+
+  | Plan | Session (5-hour) | Week |
+  |---|---|---|
+  | Pro | ~$11 | ~$170 |
+  | Max | ~$70 | ~$785 |
+  | Ultra | none | ~$1,590 |
+
+  Weekly figures: [wokey.ai's tracker](https://wokey.ai/claude-usage-limits), Nov 30 to Dec 7, 2026. Session figures: one user's logged limit hits, so rougher. It then learns your own from each reply, kept near these figures because usage on your other devices moves the same meter. `/coach` shows the figures in use. They're estimates.
 - stays quiet about moving to a cheaper model when the re-read would cost more than the switch saves. In a long chat, Opus to Sonnet or Fable to Opus usually isn't worth it; Sonnet to Haiku nearly always is.
 - asks at most once per direction (up or down) per session, unless the next task is a very different size.
 
@@ -49,9 +57,21 @@ The status line always shows the best fit for your last prompt.
 
 If Ultracode starts a workflow (many agents) for a task one agent can handle, it warns you so you can press Esc.
 
+## Setup
+
+The first time it has something to say, model-coach asks four quick questions:
+
+- **How often:** once per direction per session (default), every prompt that doesn't fit, only when a different model fits, or never (status line only).
+- **Which suggestions:** both saving usage and stepping up (default), or just one.
+- **What the box shows:** why, price and usage cost (default), just the usage cost, or just the suggestion.
+- **Switching:** ask with Switch / Keep (default), or switch on its own and tell you.
+
+Change them any time with `/coach setup`.
+
 ## Commands
 
-- `/coach`: shows your current setup, the last suggestion and the ladder.
+- `/coach`: shows your settings, plan, usage figures, the last suggestion and the ladder.
+- `/coach setup`: runs the four setup questions again.
 - `/coach off` or `/coach on`: pauses or resumes it for this session.
 
 ## Install

@@ -6,10 +6,13 @@ import {
   compare,
   family,
   isCheaperWorthIt,
-  planMultiple,
+  clampToSeed,
+  detectPlan,
+  PLAN_NAME,
   requestUsd,
   rereadUsd,
   seedPctPerUsd,
+  type Plan,
   type Advice,
   type Verdict,
 } from './coach'
@@ -46,8 +49,8 @@ type State = {
   spentUsd: number
   /** The last reading of each limit window, to learn how much of it a dollar of usage takes. */
   samples: Map<string, { spent: number; pct: number; resetsAt?: string }>
-  /** The plan as a multiple of Pro's usage, when the session says. */
-  multiple?: number
+  /** The plan, when the session says. */
+  plan?: Plan
 }
 
 /** Model ids as the desktop app's model picker lists them. */
@@ -106,8 +109,87 @@ async function run($: EngineInterface, line: string): Promise<void> {
 
 /** A tier gap this big counts as a new kind of task, so the same direction may be asked again. */
 const NEW_TASK_GAP = 2
+/** How the person wants model-coach to behave; chosen in the first-run setup, changed with /coach setup. */
+type Settings = {
+  /** every: whenever it doesn't fit; once: once per direction per session; model: only when a different model fits; never: status line only. */
+  often: 'every' | 'once' | 'model' | 'never'
+  /** both: up and down; save: only to save usage; more: only when the task needs more. */
+  direction: 'both' | 'save' | 'more'
+  /** What the question box includes. */
+  showWhy: boolean
+  showPrice: boolean
+  showUsage: boolean
+  /** ask: Switch / Keep box; auto: switch on its own and say so. */
+  mode: 'ask' | 'auto'
+}
+
+const DEFAULTS: Settings = { often: 'once', direction: 'both', showWhy: true, showPrice: true, showUsage: true, mode: 'ask' }
+const SETTINGS_KEY = 'settings'
+
+async function readSettings($: EngineInterface): Promise<Settings | undefined> {
+  const raw = await $.store.get(SETTINGS_KEY)
+  if (typeof raw !== 'object' || raw === null) return undefined
+  return { ...DEFAULTS, ...(raw as Partial<Settings>) }
+}
+
+/** One setup question; a typed answer or a dismissed box keeps the default. */
+async function pick<T extends string>($: EngineInterface, question: string, header: string, options: readonly (readonly [T, string])[], fallback: T): Promise<T> {
+  try {
+    const answer = await $.ui.ask(question, { header, options: options.map(o => o[1]) })
+    return options.find(o => o[1] === answer)?.[0] ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** The setup: four questions, saved for every session. Returns the settings chosen. */
+async function setup($: EngineInterface, st: State, isFirst: boolean): Promise<Settings> {
+  const plan = st.plan ? `You're on ${PLAN_NAME[st.plan]}. ` : ''
+  const intro = isFirst
+    ? `model-coach checks each prompt and suggests the model and effort that fit it. ${plan}Four quick questions to set it up; change them any time with /coach setup.\n\n`
+    : ''
+  const often = await pick($, `${intro}How often should it speak up?`, 'How often', [
+    ['once', 'Once per direction per session (Recommended)'],
+    ['every', "Every prompt that doesn't fit"],
+    ['model', 'Only when a different model fits'],
+    ['never', 'Never ask: status line only'],
+  ] as const, DEFAULTS.often)
+  const direction = await pick($, 'Which suggestions do you want?', 'Direction', [
+    ['both', 'Both: save usage and step up (Recommended)'],
+    ['save', 'Only when I could save usage'],
+    ['more', 'Only when the task needs more'],
+  ] as const, DEFAULTS.direction)
+  const show = await pick($, 'What should the question box show?', 'Show', [
+    ['all', 'Why, price and usage cost (Recommended)'],
+    ['usage', 'Just the usage cost'],
+    ['short', 'Just the suggestion'],
+  ] as const, 'all')
+  const mode = await pick($, 'When a better fit is found, what should happen?', 'Switching', [
+    ['ask', 'Ask me with Switch / Keep (Recommended)'],
+    ['auto', 'Switch on its own and tell me'],
+  ] as const, DEFAULTS.mode)
+  const settings: Settings = {
+    often,
+    direction,
+    showWhy: show === 'all',
+    showPrice: show === 'all',
+    showUsage: show !== 'short',
+    mode,
+  }
+  await $.store.set(SETTINGS_KEY, settings)
+  return settings
+}
+
+function settingsLine(x: Settings): string {
+  const often = { every: "every prompt that doesn't fit", once: 'once per direction per session', model: 'only when a different model fits', never: 'never (status line only)' }[x.often]
+  const dir = { both: 'save and step up', save: 'save usage only', more: 'step up only' }[x.direction]
+  const show = [x.showWhy && 'why', x.showPrice && 'price', x.showUsage && 'usage cost'].filter(Boolean).join(', ') || 'suggestion only'
+  return `Settings: speaks up ${often}; ${dir}; shows ${show}; ${x.mode === 'auto' ? 'switches on its own' : 'asks first'}. Change: /coach setup`
+}
+
 /** Per limit window, readings of how many points of it one list-price dollar took; the last ones kept. */
-const RATIO_PREFIX = 'pctPerUsd:'
+// v2: readings from 0.5.0 were learned against a wrong starting figure and are dropped.
+const RATIO_PREFIX = 'pctPerUsd2:'
 const RATIOS_KEPT = 20
 /** Only learn once the meter has moved this many points, so its rounding doesn't swamp the reading. */
 const MIN_SAMPLE_PCT = 0.3
@@ -159,9 +241,9 @@ async function pctPerUsd($: EngineInterface, st: State, kind: string): Promise<{
   if (ratios.length >= 3) {
     const sorted = [...ratios].sort((x, y) => x - y)
     const rate = sorted[Math.floor((sorted.length - 1) / 4)]
-    if (rate !== undefined) return { rate, isLearned: true }
+    if (rate !== undefined) return { rate: clampToSeed(rate, seedPctPerUsd(st.plan, kind)), isLearned: true }
   }
-  const seed = seedPctPerUsd(st.multiple, kind)
+  const seed = seedPctPerUsd(st.plan, kind)
   return seed === undefined ? undefined : { rate: seed, isLearned: false }
 }
 
@@ -189,7 +271,8 @@ async function learn($: EngineInterface, st: State): Promise<void> {
 }
 
 function pctText(pct: number): string {
-  if (pct < 0.5) return 'under 1%'
+  if (pct < 0.01) return 'under 0.01%'
+  if (pct < 1) return `about ${pct.toFixed(2)}%`
   if (pct < 10) return `about ${Math.round(pct * 2) / 2}%`
   return `about ${Math.round(pct)}%`
 }
@@ -203,7 +286,7 @@ async function rereadText($: EngineInterface, st: State, u: Usage | undefined, u
   const k = `${Math.max(1, Math.round(tokens / 1000))}k tokens`
   const ws = shownWindows(await readWindows($, u))
   if (!ws.length) {
-    if (st.multiple === undefined) return `about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} at API prices (${k})`
+    if (st.plan === undefined) return `about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} at API prices (${k})`
     return k
   }
   const parts: string[] = []
@@ -235,6 +318,7 @@ async function rateLine($: EngineInterface, st: State): Promise<string> {
  */
 async function decide($: EngineInterface, st: State, model: string, effort: string | undefined, p: Pending): Promise<void> {
   if (!p.verdict) return
+  const cfg = (await readSettings($)) ?? (await setup($, st, true))
   const a = compare({ model, effort, isUltracode: await isUltracode($, st, p.isKeyword) }, p.verdict)
   const v = p.verdict.rung
   $.ui.status(a ? `coach: ${v.family} ${v.effort} fits better` : `coach: ${v.family} ${v.effort} ✓`)
@@ -261,16 +345,34 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
     return
   }
 
-  // One ask per direction per session, unless the task is a different size from last time.
+  // The person's settings: which directions, how often.
+  if (cfg.often === 'never') return
+  if (cfg.direction === 'save' && !isDown) return
+  if (cfg.direction === 'more' && isDown) return
+  if (cfg.often === 'model' && !isModelChange) return
   const dir = isDown ? 'down' : 'up'
-  const askedTier = st.asked.get(dir)
-  if (askedTier !== undefined && Math.abs(askedTier - v.tier) < NEW_TASK_GAP) return
+  if (cfg.often === 'once') {
+    // Once per direction per session, unless the task is a different size from last time.
+    const askedTier = st.asked.get(dir)
+    if (askedTier !== undefined && Math.abs(askedTier - v.tier) < NEW_TASK_GAP) return
+  }
   st.asked.set(dir, v.tier)
 
-  let costLine = `(${a.to}: ${a.cost}.)`
-  if (isModelChange && tokens > 0) {
-    const reread = await rereadText($, st, u, rereadUsd(a.target.family, tokens), tokens)
-    costLine = `${a.to} costs ${a.cost.replace(' the price per token', ' per token')}, and re-reading this chat first takes ${reread}.`
+  const line = cfg.showWhy ? a.line : a.line.replace(/ \([^)]*\)/, '')
+  const parts: string[] = []
+  if (cfg.showPrice) parts.push(`${a.to} costs ${a.cost.replace(' the price per token', ' per token')}`)
+  if (cfg.showUsage && isModelChange && tokens > 0) {
+    parts.push(`re-reading this chat first takes ${await rereadText($, st, u, rereadUsd(a.target.family, tokens), tokens)}`)
+  }
+  const costLine = parts.length ? `${parts.join(', and ')}.` : ''
+
+  if (cfg.mode === 'auto') {
+    $.ui.toast(`model-coach switched this prompt to ${a.to}. ${line} ${costLine}`.trim())
+    st.toRun = a
+    if (a.commands.includes('/effort ultracode off')) st.isSessionUltracode = false
+    st.override = a.target
+    st.lastLine = `Switched to ${a.to} on its own.`
+    return
   }
   const isNoteSeen = (await $.store.get(NOTE_KEY)) === true
   const note = isNoteSeen
@@ -281,7 +383,7 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   const keepLabel = `Keep ${a.from}`
   let answer: string
   try {
-    answer = await $.ui.ask(`${a.line} ${costLine} Switch before Claude starts?${note}`, {
+    answer = await $.ui.ask(`${line} ${costLine} Switch before Claude starts?${note}`.replace(/  +/g, ' '), {
       header: 'Model coach',
       options: [switchLabel, keepLabel],
     })
@@ -317,13 +419,13 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     try {
-      st.multiple = planMultiple(await $.env.get('CLAUDE_CODE_SUBSCRIPTION_TYPE'), await $.env.get('CLAUDE_CODE_RATE_LIMIT_TIER'))
+      st.plan = detectPlan(await $.env.get('CLAUDE_CODE_SUBSCRIPTION_TYPE'), await $.env.get('CLAUDE_CODE_RATE_LIMIT_TIER'))
     } catch {
-      st.multiple = undefined
+      st.plan = undefined
     }
     await $.command.register({
       name: 'coach',
-      description: 'Model coach: why it suggested what it did, or `/coach on|off` for this session',
+      description: 'Model coach: settings and last suggestion; `/coach setup` to change how it works, `/coach on|off` for this session',
     })
     return next(e)
   })
@@ -332,6 +434,10 @@ export const register: Register = on => {
     const arg = e.args.trim().toLowerCase()
     if (arg === 'off') st.isPaused = true
     if (arg === 'on') st.isPaused = false
+    if (arg === 'setup') {
+      const x = await setup($, st, false)
+      return { text: `model-coach saved.\n${settingsLine(x)}` }
+    }
     const model = st.lastModel ?? (await $.session.model())
     const uc = await isUltracode($, st, false)
     return {
@@ -339,7 +445,8 @@ export const register: Register = on => {
         `model-coach is ${st.isPaused ? 'off' : 'on'} for this session.\n` +
         `Now: ${model}, effort ${st.lastEffort ?? 'medium (default)'}${uc ? ', Ultracode on' : ''}.\n` +
         `Last: ${st.lastLine}\n` +
-        `${await rateLine($, st)}\n` +
+        `${settingsLine((await readSettings($)) ?? DEFAULTS)}\n` +
+        `${st.plan ? `Plan: ${PLAN_NAME[st.plan]}. ` : ''}${await rateLine($, st)}\n` +
         `Ladder: Haiku medium (quick ops), Sonnet medium (light tasks), Opus medium (standard builds), ` +
         `Opus high (tricky work), Fable high (hardest problems).`,
     }

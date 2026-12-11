@@ -161,28 +161,46 @@ export function requestUsd(u: RequestUsage): number {
   return (input + u.output_tokens * PRICE[f]) / 1e6
 }
 
-/**
- * Starting figure for a plan's weekly limit, before model-coach has learned the person's own.
- * Measured Dec 11 2026 on a Max 20x plan (the app calls it Ultra): $28.73 of list-price usage
- * moved the weekly all-models meter 9%. Usage on other machines also counts toward the meter,
- * so this leans high. Other plans are scaled by Anthropic's stated multiples of Pro.
- */
-const WEEKLY_PCT_PER_USD_20X = 9 / 28.73
+export type Plan = 'pro' | 'max' | 'ultra'
 
-/** How many times Pro's usage the plan has (Pro 1, Max 5, Max 20x 20), or undefined. */
-export function planMultiple(subscription?: string, tier?: string): number | undefined {
+/**
+ * What a full limit window holds in API dollars, from third-party measurements (Anthropic
+ * publishes only multiples of Pro). Weekly: wokey.ai tracker, Nov 30 to Dec 7 2026 (Pro 138
+ * accounts, Max 10, Ultra many; middle halves Pro $157-176, Max $741-826, Ultra $1,428-1,721).
+ * Session (5-hour): one user's logged limit hits (Pro median ~$11, Max $58-93). Ultra has no
+ * 5-hour limit on verified accounts.
+ */
+export const PLAN_USD: Record<Plan, { five_hour?: number; seven_day: number }> = {
+  pro: { five_hour: 11, seven_day: 170 },
+  max: { five_hour: 70, seven_day: 785 },
+  ultra: { seven_day: 1590 },
+}
+
+export const PLAN_NAME: Record<Plan, string> = { pro: 'Pro', max: 'Max', ultra: 'Ultra' }
+
+/** The plan from the session's subscription and rate-limit tier (Max 20x was renamed Ultra). */
+export function detectPlan(subscription?: string, tier?: string): Plan | undefined {
   const t = `${tier ?? ''} ${subscription ?? ''}`.toLowerCase()
-  const m = t.match(/(\d+)x/)
-  if (m) return Number(m[1])
-  if (/\bpro\b/.test(t)) return 1
-  if (/\bmax\b/.test(t)) return 5
+  if (/ultra|20x/.test(t)) return 'ultra'
+  if (/max|5x/.test(t)) return 'max'
+  if (/\bpro\b/.test(t)) return 'pro'
   return undefined
 }
 
-/** Points of a limit window per list-price dollar, from the plan alone; undefined where unknown. */
-export function seedPctPerUsd(multiple: number | undefined, windowKind: string): number | undefined {
-  if (!multiple || windowKind !== 'seven_day') return undefined
-  return (WEEKLY_PCT_PER_USD_20X * 20) / multiple
+/** Points of a limit window per API dollar, from the plan alone; undefined where unknown. */
+export function seedPctPerUsd(plan: Plan | undefined, windowKind: string): number | undefined {
+  if (!plan) return undefined
+  const usd = windowKind === 'five_hour' ? PLAN_USD[plan].five_hour : windowKind === 'seven_day' ? PLAN_USD[plan].seven_day : undefined
+  return usd ? 100 / usd : undefined
+}
+
+/**
+ * Learned figures come from this machine's replies against a meter that also counts other
+ * machines, claude.ai and the phone, so they can run high. Keep them near the plan's figure.
+ */
+export function clampToSeed(learned: number, seed: number | undefined): number {
+  if (seed === undefined) return learned
+  return Math.min(seed * 1.5, Math.max(seed * 0.6, learned))
 }
 
 /** What the new model pays to read the whole chat once, in US dollars at list price. */

@@ -1,5 +1,5 @@
 {
   "name": "model-coach",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Checks each prompt and asks before Claude starts whether to switch to the model and effort that fit it. Quiet when yours already fits."
 }
