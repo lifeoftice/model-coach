@@ -15,71 +15,76 @@ function stripReminders(text: string): string {
 
 type Pending = { verdict?: Verdict; isKeyword: boolean; isAsked: boolean }
 
-export const register: Register = on => {
-  // Module state: starts over on reload, which at worst asks one extra time.
-  let isPaused = false
-  let lastModel: string | undefined
-  let lastEffort: string | undefined
-  let isSessionUltracode = false
-  const kept = new Map<string, number>()
-  let lastLine = 'No prompt checked yet.'
-  let pending: Pending | undefined
+/** Per-session state. Module state starts over on reload, which at worst asks one extra time. */
+type State = {
+  isPaused: boolean
+  lastModel?: string
+  lastEffort?: string
+  isSessionUltracode: boolean
+  kept: Map<string, number>
+  lastLine: string
+  pending?: Pending
   /** What the person switched to this turn; applied to every step of the turn. */
-  let override: Advice['target'] | undefined
+  override?: Advice['target']
+}
 
-  async function isUltracode($: EngineInterface, isKeyword: boolean): Promise<boolean> {
-    if (isKeyword || isSessionUltracode) return true
-    return (await $.settings.read({ key: 'ultracode' })) === true
+async function isUltracode($: EngineInterface, st: State, isKeyword: boolean): Promise<boolean> {
+  if (isKeyword || st.isSessionUltracode) return true
+  return (await $.settings.read({ key: 'ultracode' })) === true
+}
+
+/** Runs /model, /effort and the like as if typed, so the switch lasts past this turn. */
+async function run($: EngineInterface, line: string): Promise<void> {
+  const [name = '', ...rest] = line.replace(/^\//, '').split(' ')
+  try {
+    await $.command.run({ command: name, args: rest.join(' ') })
+  } catch {
+    // The step rewrite still switches this turn.
   }
+}
 
-  /** Runs /model, /effort and the like as if typed, so the switch lasts past this turn. */
-  async function run($: EngineInterface, line: string): Promise<void> {
-    const [name = '', ...rest] = line.replace(/^\//, '').split(' ')
-    try {
-      await $.command.run({ command: name, args: rest.join(' ') })
-    } catch {
-      // The step rewrite below still switches this turn.
-    }
+/**
+ * Asks before Claude starts: switch to the setup that fits, or keep going.
+ * Says nothing when the current setup already fits.
+ */
+async function decide($: EngineInterface, st: State, model: string, effort: string | undefined, p: Pending): Promise<void> {
+  if (!p.verdict) return
+  const a = compare({ model, effort, isUltracode: await isUltracode($, st, p.isKeyword) }, p.verdict)
+  const v = p.verdict.rung
+  $.ui.status(a ? `coach: ${v.family} ${v.effort} fits better` : `coach: ${v.family} ${v.effort} ✓`)
+  if (!a) return
+  st.lastLine = `${a.line} Switch: ${a.commands.map(c => `\`${c}\``).join(' then ')}.`
+
+  const now = await $.clock.now()
+  const keptAt = st.kept.get(a.key)
+  if (keptAt !== undefined && now - keptAt < KEEP_QUIET_MS) return
+
+  const switchLabel = `Switch to ${a.to}`
+  const keepLabel = `Keep ${a.from}`
+  let answer: string
+  try {
+    answer = await $.ui.ask(`${a.line} (${a.to}: ${a.cost}.) Switch before Claude starts?`, {
+      header: 'Model coach',
+      options: [switchLabel, keepLabel],
+    })
+  } catch {
+    // No one to ask (dismissed, or a run with no screen): leave a note and carry on.
+    $.ui.toast(`model-coach: ${st.lastLine}`)
+    return
   }
-
-  /**
-   * Asks before Claude starts: switch to the setup that fits, or keep going.
-   * Says nothing when the current setup already fits.
-   */
-  async function decide($: EngineInterface, model: string, effort: string | undefined, p: Pending): Promise<void> {
-    if (!p.verdict) return
-    const a = compare({ model, effort, isUltracode: await isUltracode($, p.isKeyword) }, p.verdict)
-    const v = p.verdict.rung
-    $.ui.status(a ? `coach: ${v.family} ${v.effort} fits better` : `coach: ${v.family} ${v.effort} ✓`)
-    if (!a) return
-    lastLine = `${a.line} Switch: ${a.commands.map(c => `\`${c}\``).join(' then ')}.`
-
-    const now = await $.clock.now()
-    const keptAt = kept.get(a.key)
-    if (keptAt !== undefined && now - keptAt < KEEP_QUIET_MS) return
-
-    const switchLabel = `Switch to ${a.to}`
-    const keepLabel = `Keep ${a.from}`
-    let answer: string
-    try {
-      answer = await $.ui.ask(`${a.line} (${a.to}: ${a.cost}.) Switch before Claude starts?`, {
-        header: 'Model coach',
-        options: [switchLabel, keepLabel],
-      })
-    } catch {
-      // No one to ask (dismissed, or a run with no screen): leave a note and carry on.
-      $.ui.toast(`model-coach: ${lastLine}`)
-      return
-    }
-    if (answer !== switchLabel) {
-      kept.set(a.key, now)
-      return
-    }
-    for (const c of a.commands) await run($, c)
-    if (a.commands.includes('/effort ultracode off')) isSessionUltracode = false
-    override = a.target
-    lastLine = `Switched to ${a.to}.`
+  // Anything but the switch button (Keep, or a typed message instead of a click) keeps the setup.
+  if (answer !== switchLabel) {
+    st.kept.set(a.key, now)
+    return
   }
+  for (const c of a.commands) await run($, c)
+  if (a.commands.includes('/effort ultracode off')) st.isSessionUltracode = false
+  st.override = a.target
+  st.lastLine = `Switched to ${a.to}.`
+}
+
+export const register: Register = on => {
+  const st: State = { isPaused: false, isSessionUltracode: false, kept: new Map(), lastLine: 'No prompt checked yet.' }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -91,15 +96,15 @@ export const register: Register = on => {
 
   on('command.run', { command: 'coach' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
-    if (arg === 'off') isPaused = true
-    if (arg === 'on') isPaused = false
-    const model = lastModel ?? (await $.session.model())
-    const uc = await isUltracode($, false)
+    if (arg === 'off') st.isPaused = true
+    if (arg === 'on') st.isPaused = false
+    const model = st.lastModel ?? (await $.session.model())
+    const uc = await isUltracode($, st, false)
     return {
       text:
-        `model-coach is ${isPaused ? 'off' : 'on'} for this session.\n` +
-        `Now: ${model}, effort ${lastEffort ?? 'medium (default)'}${uc ? ', Ultracode on' : ''}.\n` +
-        `Last: ${lastLine}\n` +
+        `model-coach is ${st.isPaused ? 'off' : 'on'} for this session.\n` +
+        `Now: ${model}, effort ${st.lastEffort ?? 'medium (default)'}${uc ? ', Ultracode on' : ''}.\n` +
+        `Last: ${st.lastLine}\n` +
         `Ladder: Haiku medium (quick ops), Sonnet medium (light tasks), Opus medium (standard builds), ` +
         `Opus high (tricky work), Fable high (hardest problems).`,
     }
@@ -108,11 +113,11 @@ export const register: Register = on => {
   // Read the prompt as it is sent; the question itself waits for Claude's first request below,
   // the first point where the real model and effort are known.
   on('prompt.submit', async ($, e, next) => {
-    if (isPaused || e.command || e.isMeta || !PERSON.has(e.origin.kind)) return next(e)
+    if (st.isPaused || e.command || e.isMeta || !PERSON.has(e.origin.kind)) return next(e)
     try {
       const text = stripReminders(e.text)
-      pending = { verdict: classify(text), isKeyword: asksUltracode(text), isAsked: false }
-      if (!pending.verdict) $.ui.status(undefined)
+      st.pending = { verdict: classify(text), isKeyword: asksUltracode(text), isAsked: false }
+      if (!st.pending.verdict) $.ui.status(undefined)
     } catch {
       // never get in the way of a prompt
     }
@@ -121,10 +126,10 @@ export const register: Register = on => {
 
   // Backup for prompts that skip prompt.submit, such as the message that opens a new desktop-app session.
   on('turn.start', async ($, e, next) => {
-    if (isPaused || e.agentId || pending || !e.text.trim()) return next(e)
+    if (st.isPaused || e.agentId || st.pending || !e.text.trim()) return next(e)
     try {
       const text = stripReminders(e.text)
-      pending = { verdict: classify(text), isKeyword: asksUltracode(text), isAsked: false }
+      st.pending = { verdict: classify(text), isKeyword: asksUltracode(text), isAsked: false }
     } catch {
       // never get in the way of a turn
     }
@@ -135,30 +140,32 @@ export const register: Register = on => {
   // request on the setup the person picked.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) return yield* next(e)
-    if (typeof e.effort === 'string') lastEffort = e.effort
-    lastModel = e.model
-    if (e.index === 0 && pending && !pending.isAsked && !isPaused) {
-      pending.isAsked = true
+    if (typeof e.effort === 'string') st.lastEffort = e.effort
+    st.lastModel = e.model
+    const p = st.pending
+    if (e.index === 0 && p && !p.isAsked && !st.isPaused) {
+      p.isAsked = true
       try {
-        await decide($, e.model, typeof e.effort === 'string' ? e.effort : undefined, pending)
+        await decide($, st, e.model, typeof e.effort === 'string' ? e.effort : undefined, p)
       } catch {
         // never get in the way of a turn
       }
     }
-    if (override) {
-      lastModel = override.family
-      lastEffort = override.effort
-      return yield* next({ ...e, model: override.family, effort: override.effort })
+    const o = st.override
+    if (o) {
+      st.lastModel = o.family
+      st.lastEffort = o.effort
+      return yield* next({ ...e, model: o.family, effort: o.effort })
     }
     return yield* next(e)
   })
 
   // A workflow fans out many agents. If the task didn't need that, say so the moment it starts.
   on('tool.call', async ($, e, next) => {
-    if (e.tool !== 'Workflow' || isPaused) return next(e)
+    if (e.tool !== 'Workflow' || st.isPaused) return next(e)
     try {
-      if (pending && !pending.isKeyword) isSessionUltracode = true
-      const v = pending?.verdict
+      if (st.pending && !st.pending.isKeyword) st.isSessionUltracode = true
+      const v = st.pending?.verdict
       if (v && !v.why.includes('big build')) {
         $.ui.toast('model-coach: a workflow (many agents) just started for a task one agent can handle. Esc stops it; `/effort ultracode off` turns Ultracode off.')
       }
@@ -169,8 +176,8 @@ export const register: Register = on => {
   })
 
   on('turn.complete', ($, e, next) => {
-    pending = undefined
-    override = undefined
+    st.pending = undefined
+    st.override = undefined
     return next(e)
   })
 }
