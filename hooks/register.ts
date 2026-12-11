@@ -26,8 +26,42 @@ type State = {
   pending?: Pending
   /** What the person switched to this turn; applied to every step of the turn. */
   override?: Advice['target']
-  /** Commands that make the switch last, run once the turn is over. */
-  toRun?: string[]
+  /** The switch to make last, once the turn is over. */
+  toRun?: Advice
+}
+
+/** Model ids as the desktop app's model picker lists them. */
+const APP_MODEL: Record<Advice['target']['family'], string> = {
+  haiku: 'claude-haiku-5-5',
+  sonnet: 'claude-sonnet-5-5',
+  opus: 'claude-opus-5-5',
+  fable: 'claude-fable-5-2',
+}
+
+/**
+ * Sets the model and effort in the desktop app's own picker, which `/model` does not reach.
+ * The app asks the person to allow it. Returns false outside the desktop app (no such tool).
+ */
+async function switchInApp($: EngineInterface, t: Advice['target']): Promise<boolean> {
+  const m = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_model', session_id: 'self', model: APP_MODEL[t.family] })
+  // Refused (the person said no, or a rule): leave the setup as it is.
+  if ('deny' in m) return true
+  // No such tool means this is not the desktop app.
+  if (m.isError) return !/no such tool|not found|unknown tool|not available/i.test(m.text ?? '')
+  await $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_effort', session_id: 'self', effort: t.effort })
+  return true
+}
+
+/** Desktop app: its picker. Terminal: /model and /effort, once the session is idle. */
+async function makeItLast($: EngineInterface, a: Advice): Promise<void> {
+  const ultracode = a.commands.filter(c => c.startsWith('/effort ultracode'))
+  let isApp = false
+  try {
+    isApp = await switchInApp($, a.target)
+  } catch {
+    isApp = false
+  }
+  await runAll($, isApp ? ultracode : a.commands)
 }
 
 /** Runs the switch commands in order, after the turn; never awaited by a hook. */
@@ -86,7 +120,7 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   }
   // Running /model here would wait for this turn to end while the turn waits for this hook,
   // so this turn switches by rewriting its requests, and the commands run once it is over.
-  st.toRun = a.commands
+  st.toRun = a
   if (a.commands.includes('/effort ultracode off')) st.isSessionUltracode = false
   st.override = a.target
   st.lastLine = `Switched to ${a.to}.`
@@ -187,12 +221,12 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     st.pending = undefined
     st.override = undefined
-    const commands = st.toRun
+    const a = st.toRun
     st.toRun = undefined
     const result = await next(e)
-    if (commands) {
-      // Not awaited: the commands wait for the session to be idle.
-      void runAll($, commands).catch(() => undefined)
+    if (a) {
+      // Not awaited: the app's prompt and the commands wait for the person and the idle session.
+      void makeItLast($, a).catch(() => undefined)
     }
     return result
   })
