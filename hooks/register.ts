@@ -1,6 +1,18 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { asksUltracode, classify, compare, family, isCheaperWorthIt, rereadUsd, type Advice, type Verdict } from './coach'
+import {
+  asksUltracode,
+  classify,
+  compare,
+  family,
+  isCheaperWorthIt,
+  planMultiple,
+  requestUsd,
+  rereadUsd,
+  seedPctPerUsd,
+  type Advice,
+  type Verdict,
+} from './coach'
 
 /** After "Keep", don't ask about the same switch again for this long. */
 const KEEP_QUIET_MS = 30 * 60 * 1000
@@ -30,8 +42,12 @@ type State = {
   toRun?: Advice
   /** The tier asked about last in each direction; one ask per direction unless the task changes a lot. */
   asked: Map<'up' | 'down', number>
-  /** The last usage reading, to learn how much of the 5-hour limit a dollar of usage takes. */
-  sample?: { usd: number; pct: number; resetsAt?: string }
+  /** List-price dollars this session has spent, priced from each reply's own token counts. */
+  spentUsd: number
+  /** The last reading of each limit window, to learn how much of it a dollar of usage takes. */
+  samples: Map<string, { spent: number; pct: number; resetsAt?: string }>
+  /** The plan as a multiple of Pro's usage, when the session says. */
+  multiple?: number
 }
 
 /** Model ids as the desktop app's model picker lists them. */
@@ -90,65 +106,127 @@ async function run($: EngineInterface, line: string): Promise<void> {
 
 /** A tier gap this big counts as a new kind of task, so the same direction may be asked again. */
 const NEW_TASK_GAP = 2
-/** Readings of how many points of the 5-hour limit one dollar of usage took; the last ones kept. */
-const RATIOS_KEY = 'pctPerUsd'
+/** Per limit window, readings of how many points of it one list-price dollar took; the last ones kept. */
+const RATIO_PREFIX = 'pctPerUsd:'
 const RATIOS_KEPT = 20
-/** Only learn from stretches with at least this much usage, so rounding doesn't swamp the reading. */
-const MIN_SAMPLE_USD = 0.5
+/** Only learn once the meter has moved this many points, so its rounding doesn't swamp the reading. */
+const MIN_SAMPLE_PCT = 0.3
+/** The last limit readings, for a new session's first prompt, before any reply has reported them. */
+const LAST_WINDOWS_KEY = 'lastWindows'
 const NOTE_KEY = 'seenLabelNote'
 
 type Usage = Awaited<ReturnType<EngineInterface['session']['usage']>>
+type Window = { kind: string; percentUsed: number; resetsAt?: string }
 
-function fiveHour(u: Usage) {
-  return u.rateLimits.find(r => r.kind === 'five_hour')
+function isWindow(x: unknown): x is Window {
+  const w = x as Window
+  return typeof w === 'object' && w !== null && typeof w.kind === 'string' && typeof w.percentUsed === 'number'
 }
 
 /**
- * Points of the 5-hour limit per dollar of usage, learned from this person's own sessions.
- * Other sessions running at the same time push readings up, so a low reading is the truer one:
- * this takes the lower quarter.
+ * The windows worth showing, in order: the session (5-hour) limit where the plan has one, then
+ * the weekly limit. Ultra has the weekly one alone; Pro and Max have both.
  */
-async function pctPerUsd($: EngineInterface): Promise<number | undefined> {
-  const raw = await $.store.get(RATIOS_KEY)
-  const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number' && x > 0) : []
-  if (ratios.length < 2) return undefined
-  const sorted = [...ratios].sort((x, y) => x - y)
-  return sorted[Math.floor((sorted.length - 1) / 4)]
+function shownWindows(ws: readonly Window[]): Window[] {
+  return ['five_hour', 'seven_day'].flatMap(k => ws.filter(w => w.kind === k))
 }
 
-/** After each turn: compare usage with the last reading and keep what a dollar cost in limit points. */
+function windowName(kind: string): string {
+  if (kind === 'five_hour') return 'session'
+  if (kind === 'seven_day') return 'weekly'
+  return kind.replace(/_/g, ' ')
+}
+
+/** The limit windows as last reported, kept across sessions for a session's first prompt. */
+async function readWindows($: EngineInterface, u: Usage | undefined): Promise<Window[]> {
+  if (u && u.rateLimits.length) {
+    const ws = u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt }))
+    await $.store.set(LAST_WINDOWS_KEY, ws)
+    return ws
+  }
+  const raw = await $.store.get(LAST_WINDOWS_KEY)
+  return Array.isArray(raw) ? raw.filter(isWindow) : []
+}
+
+/**
+ * Points of a limit window per list-price dollar: learned from this person's own replies once
+ * there are a few readings, else the plan's starting figure. Other sessions moving the same meter
+ * push readings up, so a low reading is the truer one: this takes the lower quarter.
+ */
+async function pctPerUsd($: EngineInterface, st: State, kind: string): Promise<{ rate: number; isLearned: boolean } | undefined> {
+  const raw = await $.store.get(RATIO_PREFIX + kind)
+  const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number' && x > 0) : []
+  if (ratios.length >= 3) {
+    const sorted = [...ratios].sort((x, y) => x - y)
+    const rate = sorted[Math.floor((sorted.length - 1) / 4)]
+    if (rate !== undefined) return { rate, isLearned: true }
+  }
+  const seed = seedPctPerUsd(st.multiple, kind)
+  return seed === undefined ? undefined : { rate: seed, isLearned: false }
+}
+
+/** After each turn: line up what this session spent with how far each limit meter moved. */
 async function learn($: EngineInterface, st: State): Promise<void> {
   const u = await $.session.usage()
-  const w = fiveHour(u)
-  const usd = u.cost?.usd
-  if (!w || usd === undefined) return
-  const prev = st.sample
-  const now = { usd, pct: w.percentUsed, resetsAt: w.resetsAt }
-  if (!prev || prev.resetsAt !== w.resetsAt) {
-    st.sample = now
-    return
+  await readWindows($, u)
+  for (const r of u.rateLimits) {
+    const prev = st.samples.get(r.kind)
+    const now = { spent: st.spentUsd, pct: r.percentUsed, resetsAt: r.resetsAt }
+    if (!prev || prev.resetsAt !== r.resetsAt) {
+      st.samples.set(r.kind, now)
+      continue
+    }
+    const dPct = r.percentUsed - prev.pct
+    // The meter hasn't moved enough yet: keep adding up from the older reading.
+    if (dPct < MIN_SAMPLE_PCT) continue
+    st.samples.set(r.kind, now)
+    const dUsd = now.spent - prev.spent
+    if (dUsd <= 0.01) continue // the meter moved from other sessions' work alone
+    const raw = await $.store.get(RATIO_PREFIX + r.kind)
+    const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number') : []
+    await $.store.set(RATIO_PREFIX + r.kind, [...ratios, dPct / dUsd].slice(-RATIOS_KEPT))
   }
-  const dUsd = usd - prev.usd
-  const dPct = w.percentUsed - prev.pct
-  // Too little usage since the last reading: keep adding up from it.
-  if (dUsd < MIN_SAMPLE_USD) return
-  st.sample = now
-  if (dPct <= 0) return
-  const raw = await $.store.get(RATIOS_KEY)
-  const ratios = Array.isArray(raw) ? raw.filter((x): x is number => typeof x === 'number') : []
-  await $.store.set(RATIOS_KEY, [...ratios, dPct / dUsd].slice(-RATIOS_KEPT))
 }
 
-/** "about 3% of your 5-hour limit", or dollars off a subscription, or tokens until it has learned. */
-async function rereadText($: EngineInterface, u: Usage, usd: number, tokens: number): Promise<string> {
-  const w = fiveHour(u)
+function pctText(pct: number): string {
+  if (pct < 0.5) return 'under 1%'
+  if (pct < 10) return `about ${Math.round(pct * 2) / 2}%`
+  return `about ${Math.round(pct)}%`
+}
+
+/**
+ * What re-reading the chat takes of each limit: "about 1% of your session limit (you're at 40%)
+ * and under 1% of your weekly limit (you're at 9%)". Dollars on an API key; tokens where no
+ * figure is known yet.
+ */
+async function rereadText($: EngineInterface, st: State, u: Usage | undefined, usd: number, tokens: number): Promise<string> {
   const k = `${Math.max(1, Math.round(tokens / 1000))}k tokens`
-  if (!w) return `about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} (${k})`
-  const rate = await pctPerUsd($)
-  if (rate === undefined) return `${k} (it learns your plan's usage as you go)`
-  const pct = usd * rate
-  const shown = pct < 0.5 ? 'under 1%' : pct < 10 ? `about ${Math.round(pct * 2) / 2}%` : `about ${Math.round(pct)}%`
-  return `${shown} of your 5-hour limit (you're at ${Math.round(w.percentUsed)}%)`
+  const ws = shownWindows(await readWindows($, u))
+  if (!ws.length) {
+    if (st.multiple === undefined) return `about $${usd < 0.01 ? '0.01' : usd.toFixed(2)} at API prices (${k})`
+    return k
+  }
+  const parts: string[] = []
+  for (const w of ws) {
+    const r = await pctPerUsd($, st, w.kind)
+    if (r) parts.push(`${pctText(usd * r.rate)} of your ${windowName(w.kind)} limit (you're at ${Math.round(w.percentUsed)}%)`)
+  }
+  if (!parts.length) return `${k} (model-coach is still learning your plan's usage)`
+  return parts.join(' and ')
+}
+
+/** For /coach: each limit, what a dollar of usage takes of it, and where that figure comes from. */
+async function rateLine($: EngineInterface, st: State): Promise<string> {
+  const ws = shownWindows(await readWindows($, undefined))
+  if (!ws.length) return 'Usage: no plan limits reported yet.'
+  const lines: string[] = []
+  for (const w of ws) {
+    const r = await pctPerUsd($, st, w.kind)
+    const head = `${windowName(w.kind)} limit: ${Math.round(w.percentUsed)}% used`
+    if (!r) lines.push(`${head}; still learning what a reply takes of it.`)
+    else lines.push(`${head}; $1 of usage at API prices ≈ ${r.rate.toFixed(2)}% (${r.isLearned ? 'learned from your replies' : 'starting figure for your plan'}).`)
+  }
+  return `Usage:\n  ${lines.join('\n  ')}`
 }
 
 /**
@@ -190,8 +268,8 @@ async function decide($: EngineInterface, st: State, model: string, effort: stri
   st.asked.set(dir, v.tier)
 
   let costLine = `(${a.to}: ${a.cost}.)`
-  if (isModelChange && u && tokens > 0) {
-    const reread = await rereadText($, u, rereadUsd(a.target.family, tokens), tokens)
+  if (isModelChange && tokens > 0) {
+    const reread = await rereadText($, st, u, rereadUsd(a.target.family, tokens), tokens)
     costLine = `${a.to} costs ${a.cost.replace(' the price per token', ' per token')}, and re-reading this chat first takes ${reread}.`
   }
   const isNoteSeen = (await $.store.get(NOTE_KEY)) === true
@@ -233,9 +311,16 @@ export const register: Register = on => {
     kept: new Map(),
     asked: new Map(),
     lastLine: 'No prompt checked yet.',
+    spentUsd: 0,
+    samples: new Map(),
   }
 
   on('session.start', async ($, e, next) => {
+    try {
+      st.multiple = planMultiple(await $.env.get('CLAUDE_CODE_SUBSCRIPTION_TYPE'), await $.env.get('CLAUDE_CODE_RATE_LIMIT_TIER'))
+    } catch {
+      st.multiple = undefined
+    }
     await $.command.register({
       name: 'coach',
       description: 'Model coach: why it suggested what it did, or `/coach on|off` for this session',
@@ -254,6 +339,7 @@ export const register: Register = on => {
         `model-coach is ${st.isPaused ? 'off' : 'on'} for this session.\n` +
         `Now: ${model}, effort ${st.lastEffort ?? 'medium (default)'}${uc ? ', Ultracode on' : ''}.\n` +
         `Last: ${st.lastLine}\n` +
+        `${await rateLine($, st)}\n` +
         `Ladder: Haiku medium (quick ops), Sonnet medium (light tasks), Opus medium (standard builds), ` +
         `Opus high (tricky work), Fable high (hardest problems).`,
     }
@@ -288,7 +374,14 @@ export const register: Register = on => {
   // Claude's first request of the turn: nothing has been spent yet. Ask here, then send the
   // request on the setup the person picked.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId) return yield* next(e)
+    if (e.agentId) {
+      // A subagent's replies count toward the plan's limits too.
+      for await (const c of next(e)) {
+        if (c.kind === 'stop' && c.usage) st.spentUsd += requestUsd(c.usage)
+        yield c
+      }
+      return
+    }
     if (typeof e.effort === 'string') st.lastEffort = e.effort
     st.lastModel = e.model
     const p = st.pending
@@ -304,9 +397,11 @@ export const register: Register = on => {
     if (o) {
       st.lastModel = o.family
       st.lastEffort = o.effort
-      return yield* next({ ...e, model: o.family, effort: o.effort })
     }
-    return yield* next(e)
+    for await (const c of next(o ? { ...e, model: o.family, effort: o.effort } : e)) {
+      if (c.kind === 'stop' && c.usage) st.spentUsd += requestUsd(c.usage)
+      yield c
+    }
   })
 
   // A workflow fans out many agents. If the task didn't need that, say so the moment it starts.

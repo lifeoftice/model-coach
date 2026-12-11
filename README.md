@@ -34,7 +34,12 @@ After you switch, Claude answers on the new model right away. The model name at 
 
 A new model has to read the whole chat once before it answers, because the cache of what's already been read belongs to the old model. The longer the chat, the more that costs. So model-coach:
 
-- shows that cost in the question. On a Claude plan it's shown as a share of your 5-hour limit, learned from your own usage over the first few sessions (until then it shows the chat's size in tokens). On an API key it's shown in dollars.
+- shows that cost in the question, in your plan's terms:
+  - **Ultra:** a share of your weekly limit, e.g. "about 0.5% of your weekly limit (you're at 9%)".
+  - **Pro and Max:** your session (5-hour) limit and your weekly limit, side by side.
+  - **API key:** dollars at API prices.
+
+  It starts from a figure for your plan (measured on an Ultra plan in Dec 2026 and scaled for Pro and Max), then learns your own from each reply: it prices every reply from its token counts and watches how far your limit meters move. `/coach` shows the figures it's using and whether they're learned yet. They're estimates.
 - stays quiet about moving to a cheaper model when the re-read would cost more than the switch saves. In a long chat, Opus to Sonnet or Fable to Opus usually isn't worth it; Sonnet to Haiku nearly always is.
 - asks at most once per direction (up or down) per session, unless the next task is a very different size.
 

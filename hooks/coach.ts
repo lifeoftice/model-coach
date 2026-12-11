@@ -140,6 +140,51 @@ const CACHE_READ = 0.1
 const TASK_REQUESTS = 8
 const TASK_OUTPUT_TOKENS = 1500
 
+/** Token counts one request reports (a turn step's stop chunk). */
+export type RequestUsage = {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+  ephemeral_1h_input_tokens?: number
+  model: string
+}
+
+/** List-price cost of one request, in US dollars. One-hour cache writes cost 2x input. */
+export function requestUsd(u: RequestUsage): number {
+  const f = family(u.model)
+  if (!f) return 0
+  const pin = PRICE_IN[f]
+  const w1h = u.ephemeral_1h_input_tokens ?? 0
+  const w5m = Math.max(0, u.cache_creation_input_tokens - w1h)
+  const input = u.input_tokens * pin + w5m * pin * CACHE_WRITE + w1h * pin * 2 + u.cache_read_input_tokens * pin * CACHE_READ
+  return (input + u.output_tokens * PRICE[f]) / 1e6
+}
+
+/**
+ * Starting figure for a plan's weekly limit, before model-coach has learned the person's own.
+ * Measured Dec 11 2026 on a Max 20x plan (the app calls it Ultra): $28.73 of list-price usage
+ * moved the weekly all-models meter 9%. Usage on other machines also counts toward the meter,
+ * so this leans high. Other plans are scaled by Anthropic's stated multiples of Pro.
+ */
+const WEEKLY_PCT_PER_USD_20X = 9 / 28.73
+
+/** How many times Pro's usage the plan has (Pro 1, Max 5, Max 20x 20), or undefined. */
+export function planMultiple(subscription?: string, tier?: string): number | undefined {
+  const t = `${tier ?? ''} ${subscription ?? ''}`.toLowerCase()
+  const m = t.match(/(\d+)x/)
+  if (m) return Number(m[1])
+  if (/\bpro\b/.test(t)) return 1
+  if (/\bmax\b/.test(t)) return 5
+  return undefined
+}
+
+/** Points of a limit window per list-price dollar, from the plan alone; undefined where unknown. */
+export function seedPctPerUsd(multiple: number | undefined, windowKind: string): number | undefined {
+  if (!multiple || windowKind !== 'seven_day') return undefined
+  return (WEEKLY_PCT_PER_USD_20X * 20) / multiple
+}
+
 /** What the new model pays to read the whole chat once, in US dollars at list price. */
 export function rereadUsd(want: Family, contextTokens: number): number {
   return (contextTokens / 1e6) * PRICE_IN[want] * CACHE_WRITE
